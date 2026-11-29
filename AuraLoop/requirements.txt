@@ -1,0 +1,10 @@
+numpy>=1.24
+fastapi>=0.110
+uvicorn>=0.27
+# tests only
+pytest
+httpx
+# optional: real PhysioNet data
+# wfdb
+# optional: laptop voice on Windows/Linux without built-in speech
+# pyttsx3

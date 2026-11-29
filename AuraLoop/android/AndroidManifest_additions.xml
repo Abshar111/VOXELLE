@@ -1,0 +1,32 @@
+<!--
+  Merge these into app/src/main/AndroidManifest.xml (do not replace your whole file).
+  1) The <uses-permission> lines go inside <manifest>, above <application>.
+  2) Add android:usesCleartextTraffic="true" to your existing <application ...> tag.
+     Without it, Android 9+ blocks plain http:// and you get:
+     "CLEARTEXT communication to 127.0.0.1 not permitted by network security policy".
+  3) Keep your own <activity> entry and package name.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- send readings to the laptop -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Bluetooth to the wristband: Android 12+ -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <!-- Bluetooth on Android 11 and older -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+
+    <!-- BLE scanning needs location on older Android, and the MS SDK asks for it -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
+    <application
+        android:usesCleartextTraffic="true"
+        ... keep all your existing attributes and the <activity> entry ... >
+    </application>
+</manifest>
