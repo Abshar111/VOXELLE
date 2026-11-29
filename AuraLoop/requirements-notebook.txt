@@ -1,3 +1,0 @@
-# For the walkthrough notebook (in addition to requirements.txt)
-jupyter
-matplotlib
