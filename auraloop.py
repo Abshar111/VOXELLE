@@ -188,6 +188,27 @@ EXERCISES = {
                          "label": "March in place with high knees for 60 s, then rest 60 s"},
 }
 
+# --- Sound options (played by the browser when you tap "Try this") ---------------------------------------
+# Evidence for binaural beats and 432 Hz is mixed, so they start with WEAK priors (close to "music") and are
+# compared against the silent control option (quiet_rest): the app learns per person which one, if any, helps.
+#   alpha_10hz : 200 Hz left ear / 210 Hz right ear -> 10 Hz binaural beat (needs headphones)
+#   theta_6hz  : 200 Hz left ear / 206 Hz right ear ->  6 Hz binaural beat (needs headphones)
+#   tone_432hz : soft 432 Hz tone with a slow 0.1 Hz swell to breathe along with (works on speakers)
+LIKELIHOODS.update({
+    "alpha_10hz": _mk(_PHYS, (.44, .24, .12, .20), (.12, .44, .08, .36), (.22, .34, .14, .30), (.14, .28, .20, .38)),
+    "theta_6hz":  _mk(_PHYS, (.40, .26, .12, .22), (.10, .42, .08, .40), (.30, .30, .14, .26), (.14, .28, .20, .38)),
+    "tone_432hz": _mk(_PHYS, (.42, .25, .12, .21), (.12, .45, .08, .35), (.22, .34, .14, .30), (.14, .28, .20, .38)),
+})
+EXERCISES.update({
+    "alpha_10hz": {"type": "calming", "category": "audio", "duration": 180, "audio": {"kind": "binaural", "carrier": 200, "beat": 10},
+                   "label": "Listen to a 10 Hz alpha binaural beat with headphones, eyes closed"},
+    "theta_6hz":  {"type": "calming", "category": "audio", "duration": 180, "audio": {"kind": "binaural", "carrier": 200, "beat": 6},
+                   "label": "Listen to a 6 Hz theta binaural beat with headphones, breathing slowly"},
+    "tone_432hz": {"type": "calming", "category": "audio", "duration": 180, "audio": {"kind": "tone", "freq": 432},
+                   "label": "Listen to a soft 432 Hz tone and breathe with its slow swell"},
+})
+AUDIO_OPTIONS = ("alpha_10hz", "theta_6hz", "tone_432hz")
+
 # Sanity check all tables sum to 1.0 and contain no zeros
 for _ex, _tbl in LIKELIHOODS.items():
     for _h, _row in _tbl.items():
@@ -380,74 +401,63 @@ def recovery_pct(baseline, peak, recovery):
 
 
 def label_session(kind, hr, cuts=None):
+    """Labels the body's response to an option from the 8 macro-BPM parameters (features.py), which are valid
+    for a wristband that reports about one reading every 30 s:
+      calming/sleep : drop vs baseline (pct_change), hr_slope, rolling_sd, time_above_thresh, hr_accel
+      hydration     : drop + a falling slope
+      activating    : share of the rise recovered + recovery_slope
+    Returns (outcome, metric, features). metric = fractional drop (calming/hydration) or recovery ratio (activating)."""
     cuts = cuts or {}
     feats = F.extract_session_features(hr)
-    base = feats["baseline"]
+    base, peak, rec = feats["baseline"], feats["peak"], feats["recovery"]
+    drop = -feats["pct_change"] / 100.0
+    slope, sd, t_above = feats["hr_slope"], feats["rolling_sd"], feats["time_above_thresh"]
+    rec_slope, accel = feats["recovery_slope"], feats["hr_accel"]
+    stream = feats["has_stream"]
 
     if kind == "activating":
-        r_pct = recovery_pct(base, feats["peak"], feats["recovery"])
-        tau = feats["recovery_tau"]
-        if tau is not None:
-            tau_score = clip01((90.0 - tau) / 65.0)
-            blended = 0.65 * r_pct + 0.35 * tau_score
+        a_fast, a_mod = cuts.get("act_fast", ACT_FAST), cuts.get("act_mod", ACT_MOD)
+        ratio = clip01((peak - rec) / max(1.0, peak - base))
+        if stream and (ratio >= a_fast or (ratio >= a_fast - 0.08 and rec_slope <= -12.0)):
+            label = "fast"
+        elif ratio >= a_fast:
+            label = "fast"
+        elif ratio >= a_mod or (stream and rec_slope <= -6.0):
+            label = "moderate"
         else:
-            blended = r_pct
-        fast_cut = cuts.get("act_fast", ACT_FAST)
-        mod_cut = cuts.get("act_mod", ACT_MOD)
-        label = "fast" if blended > fast_cut else "moderate" if blended >= mod_cut else "slow"
-        return label, blended, feats
-
-    drop = (base - feats["after"]) / max(base, 1.0)
-
-    if not feats["has_stream"]:
-        if kind == "hydration":
-            if drop > WATER_BIG:
-                return "volume_recovery", drop, feats
-            elif drop >= WATER_SMALL:
-                return "blunted_drop", drop, feats
-            return "none", drop, feats
-        else:
-            if drop > CALMING_BIG:
-                return "vagal_shift", drop, feats
-            elif drop >= CALMING_SMALL:
-                return "blunted_drop", drop, feats
-            return "none", drop, feats
-
-    vagal_rebound = (
-        feats["rmssd_delta"] > 4.0
-        or feats["rsa_amp"] > 4.2
-        or feats["dc_delta"] > 3.0
-    )
-    sympathetic_lock = (
-        feats["baevsky_si"] > 350.0
-        or (feats["rmssd_delta"] < 2.0 and feats["rsa_amp"] < 2.5)
-    )
-    fluid_stabilized = (
-        feats["drift_slope"] <= 0.1
-        and feats["dc_delta"] > 1.8
-        and feats["rsa_amp"] <= 4.2
-    )
+            label = "slow"
+        feats["rule"] = f"recovered {ratio:.0%} of the rise, recovery slope {rec_slope:+.1f} bpm/min"
+        return label, ratio, feats
 
     if kind == "hydration":
-        if drop >= WATER_SMALL and fluid_stabilized and not sympathetic_lock:
-            return "volume_recovery", drop, feats
-        if drop > WATER_BIG and vagal_rebound:
-            return "vagal_shift", drop, feats
-        if drop >= WATER_SMALL:
-            return "blunted_drop", drop, feats
-        return "none", drop, feats
+        w_big, w_small = cuts.get("water_big", WATER_BIG), cuts.get("water_small", WATER_SMALL)
+        if stream:
+            ok = (drop >= w_big and slope <= -0.5) or (drop >= w_small and slope <= -1.2)
+            label = "volume_recovery" if ok else ("blunted_drop" if drop >= w_small else "none")
+        else:
+            label = "volume_recovery" if drop >= w_big else ("blunted_drop" if drop >= w_small else "none")
+        feats["rule"] = f"drop {drop:.1%}, slope {slope:+.1f} bpm/min"
+        return label, drop, feats
 
-    feats["rule"] = (f"drop={drop:.3f}, vagal_rebound={vagal_rebound}, sympathetic_lock={sympathetic_lock}, "
-                     f"fluid_stabilized={fluid_stabilized}")
-    if drop >= CALMING_SMALL and vagal_rebound and feats["rmssd_delta"] > 1.5:
-        return "vagal_shift", drop, feats
-    if drop >= CALMING_SMALL and sympathetic_lock:
-        return "blunted_drop", drop, feats
-    if drop >= WATER_SMALL and fluid_stabilized and drop < CALMING_BIG:
-        return "volume_recovery", drop, feats
-    if drop > CALMING_BIG:
-        return "vagal_shift", drop, feats
-    return "none", drop, feats
+    c_big, c_small = cuts.get("calming_big", CALMING_BIG), cuts.get("calming_small", CALMING_SMALL)
+    if stream:
+        if drop >= c_big and slope <= -2.0 and t_above <= 30.0 and (sd >= 1.2 or drop >= c_big * 1.25):
+            label = "vagal_shift"
+        elif drop >= c_big:
+            label = "vagal_shift"
+        elif drop >= c_small or (drop >= 0.015 and (sd < 1.1 or accel > 0.5)):
+            label = "blunted_drop"
+        else:
+            label = "none"
+    else:
+        label = "vagal_shift" if drop >= c_big else ("blunted_drop" if drop >= c_small else "none")
+    if kind == "sleep" and label == "blunted_drop":
+        label = "none"
+    feats["rule"] = (f"drop {drop:.1%}, slope {slope:+.1f} bpm/min, SD {sd:.1f}, {t_above:.0f} s above baseline+5, "
+                     f"accel {accel:+.1f}")
+    return label, drop, feats
+
+
 def reward(kind, metric, felt_score, feats=None):
     """Bandit reward. How the PERSON felt leads; heart-rate change and vagal gain refine it.
     See reward_parts() for the exact rule (shown in the Backend trace)."""
@@ -578,16 +588,18 @@ class SimulatedUser:
                 hr = target_end + (peak - target_end) * math.exp(-t / tau) + rng.gauss(0, 1.1)
                 seq.append(hr)
             return {"baseline_series": self._make_baseline_stream(),
-                    "peak": peak, "recovery_series": seq}
+                    "peak": peak, "recovery_series": seq, "dt_sec": 1.0}
 
         # Calming / Hydration waveform synthesis
+        # drop sizes follow the 30 s-band simulator in features/auraloop (macro-BPM features): a strong calming
+        # response falls ~9-15%, a blunted one only ~2-4.5%.
         if outcome == "vagal_shift":
-            drop = rng.uniform(0.10, 0.16)
+            drop = rng.uniform(0.09, 0.15)
             rsa_amp = rng.uniform(2.8, 4.2)   # strong 0.1 Hz respiratory sinus arrhythmia wave
             noise = 1.6
             drift = -0.03
         elif outcome == "blunted_drop":
-            drop = rng.uniform(0.04, 0.075)
+            drop = rng.uniform(0.02, 0.045)
             rsa_amp = rng.uniform(0.3, 0.8)   # blunted wave (caffeine rigidity)
             noise = 0.45                      # narrow RR spread -> high Baevsky SI
             drift = 0.0
@@ -608,7 +620,7 @@ class SimulatedUser:
             wave = rsa_amp * math.sin(2 * math.pi * 0.1 * t)
             hr = base * (1.0 - drop * progress) + wave + t * drift + rng.gauss(0, noise)
             seq.append(hr)
-        return {"baseline_series": self._make_baseline_stream(), "session_series": seq}
+        return {"baseline_series": self._make_baseline_stream(), "session_series": seq, "dt_sec": 1.0}
 
     def run(self, exercise):
         rng = self.rng
@@ -763,7 +775,7 @@ def label_activity(baseline, peak, recovery, fast=ACT_FAST, mod=ACT_MOD):
 
 
 def reward_parts(kind, metric, felt_score, feats=None):
-    """reward = 0.60 x felt + 0.25 x heart-rate part + 0.15 x vagal part   (0.65 / 0.35 without a stream)
+    """reward = 0.60 x felt + 0.25 x heart-rate part + 0.15 x slope part   (0.65 / 0.35 without a stream)
     then the person's own rating has the final say on win/loss for Thompson sampling:
       felt <= 4  ->  reward capped at 0.45 (counts as a LOSS, the option moves down)
       felt >= 7  ->  reward at least 0.55 (counts as a WIN, the option moves up)
@@ -776,8 +788,10 @@ def reward_parts(kind, metric, felt_score, feats=None):
         hr_part = clip01(metric / 0.14)
     felt = (felt_score - 1) / 9.0
     if feats and feats.get("has_stream"):
-        vb = clip01((feats["rmssd_delta"] + feats["dc_delta"]) / 16.0)
-        raw, w, parts = 0.60 * felt + 0.25 * hr_part + 0.15 * vb, "felt 0.60 / heart rate 0.25 / vagal 0.15", {"vagal_bonus": vb}
+        # slope part (features.py): how fast the heart rate fell during the option (or recovered after activity)
+        sl = -(feats.get("recovery_slope") or 0) / 75.0 if kind == "activating" else -(feats.get("hr_slope") or 0) / 20.0
+        vb = clip01(sl / 0.20)
+        raw, w, parts = 0.60 * felt + 0.25 * hr_part + 0.15 * vb, "felt 0.60 / heart rate 0.25 / slope 0.15", {"slope_bonus": vb}
     else:
         raw, w, parts = 0.65 * felt + 0.35 * hr_part, "felt 0.65 / heart rate 0.35", {}
     if felt_score <= 4:
@@ -826,8 +840,8 @@ def recommend(cause):
 # ----------------------------------------------------------------------------
 def agent_message(entry):
     f = entry["features"]
-    diag = (f"RMSSD {f['rmssd_delta']:+.1f}ms, RSA {f['rsa_amp']:.1f}bpm, "
-            f"SI {f['baevsky_si']:.0f}, SD2/SD1 {f['sd2_sd1']:.2f}, DC {f['dc_delta']:+.1f}ms")
+    diag = (f"change {f.get('baseline_dev', 0):+.1f} bpm, slope {f.get('hr_slope', 0):+.1f} bpm/min, "
+            f"SD {f.get('rolling_sd', 0):.1f}, above-threshold {f.get('time_above_thresh', 0):.0f} s")
     return (f"After {entry['exercise']} -> '{entry['outcome']}' [{diag}] "
             f"(felt {entry['felt']}/10). Beliefs: "
             + ", ".join(f"{h} {p:.0%}" for h, p in entry["posterior"].items()) + ".")

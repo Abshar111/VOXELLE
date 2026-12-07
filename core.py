@@ -11,7 +11,10 @@ from datetime import datetime
 from urllib.parse import urlparse, parse_qs, quote
 import numpy as np
 import auraloop as A
+import features as FEAT
+import assistant as AS
 import llm as LLM
+import sports as SP
 import personalize as P
 import memory as M
 import hrv as HV
@@ -33,6 +36,15 @@ def _load_dotenv(path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 _load_dotenv()
 PORT = int(os.environ.get("PORT", 8000))
 HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.environ.get("AURALOOP_DATA") or HERE         # where profiles, the database and logs live
+os.makedirs(DATA, exist_ok=True)
+SHOW_CHAT_IN_LOGS = os.environ.get("SHOW_CHAT_IN_LOGS", "0") == "1"   # conversations stay private by default
+
+
+def priv(text):
+    """What the terminal, log file and calculation trace show instead of the user's own words."""
+    t = str(text or "")
+    return t if SHOW_CHAT_IN_LOGS else f"(private message, {len(t)} characters)"
 DEMO_SECS = int(os.environ.get("DEMO_SECS", 20))        # shortens each exercise timer for live demos
 OK_SECS = int(os.environ.get("OK_SECS", 30))            # elder: time to answer "are you OK?" before escalation
 ASSIST_EVERY = int(os.environ.get("ASSIST_EVERY", 25))  # elder: seconds between spoken assist instructions
@@ -50,7 +62,8 @@ COOLDOWN = int(os.environ.get("COOLDOWN", 45 if DEMO_MODE else 60))           # 
 FLASH_HIGH = float(os.environ.get("FLASH_HIGH", 100 if DEMO_MODE else 125))   # red screen flash at/above (raw BPM)
 FLASH_LOW = float(os.environ.get("FLASH_LOW", 50 if DEMO_MODE else 40))       # red screen flash at/below (raw BPM)
 CRIT_BPM = FLASH_HIGH
-LOW_LIMIT = float(os.environ.get("LOW_LIMIT", 50))      # drop popup only at/below this (absolute)
+LOW_LIMIT = float(os.environ.get("LOW_LIMIT", 50))      # drop popup always at/below this (absolute)
+DROP_DELTA = float(os.environ.get("DROP_DELTA", 15))    # ...and also when this far BELOW your own baseline
 HIGH_LIMIT = float(os.environ.get("HIGH_LIMIT", 100))   # spike popup line never above this
 WARMUP = int(os.environ.get("WARMUP_READINGS", 10))     # first readings after setup: learn only, no popups
 MAX_ROUNDS = 3                                          # option rounds per alert before stopping
@@ -68,7 +81,7 @@ GENTLE_STAGES = [   # elder profile or a health red flag: no running
 ]
 L = threading.RLock()
 CLIENTS = []
-ACT = {"sedentary": "low", "light": "low", "moderate": "moderate", "active": "high"}
+ACT = {"sedentary": "low", "light": "low", "moderate": "moderate", "active": "high", "athlete": "high"}
 
 SCORE_SYS = ("You are a scoring component in a wellness-experiment app, not a doctor. Score integers 1-10 for how strongly the "
              "user text suggests each cause: stress, caffeine, sleep_debt, dehydration. 1=no evidence, score only what is said, "
@@ -149,11 +162,11 @@ def ols_slope(ts, ys):
 #   (2) written to logs/auraloop.log, (3) stored in the SQLite 'events' table, and
 #   (4) streamed to the Backend tab of the interface.
 # =====================================================================================================
-os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)
+os.makedirs(os.path.join(DATA, "logs"), exist_ok=True)
 LOG = logging.getLogger("auraloop")
 if not LOG.handlers:
     LOG.setLevel(logging.INFO)
-    _fh = logging.FileHandler(os.path.join(HERE, "logs", "auraloop.log"), encoding="utf-8")
+    _fh = logging.FileHandler(os.path.join(DATA, "logs", "auraloop.log"), encoding="utf-8")
     _fh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     _ch = logging.StreamHandler()
     _ch.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
@@ -198,6 +211,10 @@ def trace(engine, kind, title, data=None, store=True):
     return e
 
 
+F8 = FEAT.MACRO_KEYS
+THEMES = ("rose", "ocean", "forest", "lavender", "sunset", "night", "contrast")
+
+
 # =====================================================================================================
 # STORE - every live input is saved to SQLite (auraloop.db) so it can improve future outcomes
 #   readings : every BPM reading with the adjusted value, baseline, caffeine level, HRV, calm flag
@@ -205,7 +222,7 @@ def trace(engine, kind, title, data=None, store=True):
 #   sessions : every exercise tried, its outcome, felt score, reward and the 8 features
 #   events   : the calculation trace (check-ins, Bayes updates, alerts, training, learning)
 # =====================================================================================================
-DB_PATH = os.path.join(HERE, os.environ.get("AURALOOP_DB", "auraloop.db"))
+DB_PATH = os.path.join(DATA, os.environ.get("AURALOOP_DB", "auraloop.db"))
 SCHEMA = {
     "readings": "t REAL, bpm REAL, source TEXT, mode TEXT, adj REAL, offset REAL, caf_level REAL, mu REAL, sd REAL,"
                 " calm INTEGER, episode INTEGER, rmssd REAL, sdnn REAL, si REAL, lfhf REAL, stress REAL, pid TEXT",
@@ -312,6 +329,8 @@ class Engine:
 
     def reset(self):
         self.profile = self.agent = self.plan = None
+        self.chat_pending = None
+        self.safety_asked = 0
         self.mu, self.var, self.obs_var = 74.0, 25.0, 36.0
         self.phase, self.msgs, self.hist, self.sugg, self.session, self.convo = "setup", [], [], [], None, []
         self.over = self.under = 0
@@ -327,6 +346,9 @@ class Engine:
         self.fitness, self.toasts, self.tid = None, [], 0
         self.pid = uuid.uuid4().hex[:12]
         self.warm, self.ok_streak, self.preferred = WARMUP, 0, []
+        self.workout, self.workouts, self.rest_log = None, [], []
+        self.coach_seen, self.coach_msgs, self.last_insights = {}, [], None
+        self.crisis, self.cards = None, []
         self.last_q, self.last_chips, self.last_shown, self.past_answers = None, [], [], []
         self.flags = {"calm": 0, "episode": 0}
 
@@ -352,6 +374,13 @@ class Engine:
             if urgent:
                 N.hub_say(text)
 
+    def hr_word(self):
+        em, th = self.em or {}, self.thresholds() if self.ready else {}
+        b = em.get("bpm")
+        if not b or not th:
+            return None
+        return "high" if b > th["high"] else "low" if b < th["low"] else "normal"
+
     def name(self):
         return (self.profile or {}).get("name", "")
 
@@ -360,7 +389,9 @@ class Engine:
         """Alert lines from the Bayesian baseline (mu) and the Bayesian personal spread (sqrt(obs_var))."""
         spread = math.sqrt(self.obs_var)
         delta = max(SPIKE_DELTA, Z_SPREAD * spread)
-        return {"high": min(self.mu + delta, HIGH_LIMIT), "low": LOW_LIMIT, "delta": delta, "spread": spread,
+        drop = max(DROP_DELTA, 2.0 * spread)
+        return {"high": min(self.mu + delta, HIGH_LIMIT), "low": max(LOW_LIMIT, self.mu - drop), "delta": delta,
+                "drop_delta": drop, "spread": spread,
                 "flash_high": FLASH_HIGH, "flash_low": FLASH_LOW, "consec": CONSEC, "demo": DEMO_MODE}
 
     def learn_spread(self, resid, w=0.2):
@@ -401,11 +432,14 @@ class Engine:
         if self.training:
             self.training_step(now, adj)
             stage = self.training_stage_name()
-        exercising = stage in ("walk", "run", "recover")
+        exercising = stage in ("walk", "run", "recover") or self.workout is not None
+        if self.workout is not None:
+            self.workout_step(bpm, now, sh, active)
         warming = self.warm > 0
         if warming:
             self.warm -= 1
-        can_learn = self.phase == "monitoring" and not self.episode and off["exertion"] < 2 and not exercising
+        can_learn = self.phase == "monitoring" and not self.episode and off["exertion"] < 2 and not exercising \
+            and STREAM.get("learn", True)
         # Robust Bayesian baseline: Student-t likelihood (nu = 4) via its EM weight w = (nu+1)/(nu+z^2).
         # Normal readings count fully; a short spike counts little; a STEADY new level is learned within minutes.
         z_res = (adj - mu) / math.sqrt(self.obs_var)
@@ -417,6 +451,8 @@ class Engine:
             self.var = max(1 / (pp + op) + 0.05, 2.0)
         if learned:
             self.learn_spread(adj - mu)
+            if not self.rest_log or now - self.rest_log[-1][0] > 6 * 3600:
+                self.rest_log = (self.rest_log + [(now, round(self.mu, 1))])[-60:]   # resting HR trend
             if active and now - self._bl_t >= 30:
                 self._bl_t = now
                 trace(self.kind, "baseline", "Bayesian baseline + threshold update", {
@@ -447,7 +483,12 @@ class Engine:
         self.em = dict(bpm=bpm, adj=adj, off=off, dev=adj - mu, pct=(adj - mu) / mu * 100, thr=thr,
                        tabove=self.tabove, rec=rec if rec is not None else 0.0, stress=stress)
         crit = "high" if bpm >= FLASH_HIGH else "low" if bpm <= FLASH_LOW else None
-        self.critical = bool(crit) and not exercising
+        if self.workout is not None:
+            # sports mode: high heart rate is expected; flash only above your max heart rate, or a real low
+            crit = "high" if bpm >= self.workout.hrmax0 else "low" if bpm <= FLASH_LOW else None
+            self.critical = bool(crit)
+        else:
+            self.critical = bool(crit) and not exercising
         self.crit_kind = crit if self.critical else None
         if active and self.critical and now - self._flash_t > 20:
             self._flash_t = now
@@ -467,7 +508,7 @@ class Engine:
                 "spike/drop counters": [self.over, self.under],
                 "stress index": f"100/(1+exp(-z)), z = 0.1*(adj-mu) - 0.04*(RMSSD-ref) + 0.5*ln(SI/ref) = {z:.3f} -> {stress:.0f}"},
                 store=False)
-        if self.episode and self.phase in ("checkin", "suggest"):
+        if self.episode and self.episode["kind"] != "support" and self.phase in ("checkin", "suggest"):
             self.ok_streak = self.ok_streak + 1 if calm else 0
             if self.ok_streak >= CONSEC and now - self.episode["t0"] >= 8:
                 self.auto_resolve(bpm, now)
@@ -483,7 +524,31 @@ class Engine:
         return 30 if (self.training and self.training.get("protocol_done")) else COOLDOWN
 
     def blocked_alerts(self):
-        return self.warm > 0 or bool(self.training and not self.training.get("protocol_done"))
+        return self.warm > 0 or self.workout is not None or self.crisis_active() or \
+            bool(self.training and not self.training.get("protocol_done"))
+
+    def alert_status(self):
+        """Plain-language reason why heart-rate check-ins are on or paused (shown in the app)."""
+        now, th = time.time(), self.thresholds()
+        if self.warm > 0:
+            return {"on": False, "text": f"Learning your normal heart rate: check-ins start after {self.warm} more reading{'s' if self.warm != 1 else ''}."}
+        if self.crisis_active():
+            return {"on": False, "text": f"Heart-rate check-ins are paused for {int((1800 - (now - self.crisis['t'])) // 60) + 1} min after our support conversation."}
+        if self.workout is not None:
+            return {"on": False, "text": "Paused while you work out (a high heart rate is expected)."}
+        if self.training and not self.training.get("protocol_done"):
+            return {"on": False, "text": "Paused during the 5-minute heart test."}
+        if self.kind == "elder" and self.emergency is not None:
+            return {"on": False, "text": "Emergency check in progress."}
+        if now < self.memory.snooze_until:
+            return {"on": False, "text": f"Check-ins snoozed for {int((self.memory.snooze_until - now) // 60) + 1} min (you said you were fine or not now)."}
+        off = (self.em or {}).get("off") or {}
+        why = f" (allowing {off['total']:.0f} bpm for coffee/activity you told me about)" if off.get("total", 0) >= 2 else ""
+        return {"on": True, "text": f"I'll check in if your heart rate stays above {th['high']:.0f} or below {th['low']:.0f} bpm for "
+                                    f"{CONSEC} readings in a row{why}."}
+
+    def crisis_active(self):
+        return bool(self.crisis and time.time() - self.crisis["t"] < 1800)
 
     # ------------------------------------------------------------------ training: 5-min movement test + watching
     def start_training(self, minutes=20, calib_min=None):
@@ -656,6 +721,129 @@ class Engine:
                 "n": T["n"], "spikes": T["spikes"], "drops": T["drops"], "suggestions": T["suggestions"],
                 "sessions": T["sessions"], "fitness": self.fitness}
 
+    # ------------------------------------------------------------------ sports mode
+    def female(self):
+        return str((self.profile or {}).get("sex", "")).lower().startswith("f")
+
+    def hr_limits(self):
+        """Resting HR = your Bayesian baseline; max HR = Tanaka prediction, raised by any higher max you've reached."""
+        age = int((self.profile or {}).get("age") or 30)
+        pred = SP.hrmax_predicted(age)
+        seen = max([w.get("max") or 0 for w in self.workouts if not w.get("simulated")] + [0])
+        return round(self.mu, 1), round(max(pred, seen), 1), round(pred, 1)
+
+    def start_workout(self, activity="Running", goal="free"):
+        rest, hrmax, pred = self.hr_limits()
+        activity = activity if activity in SP.ACTIVITIES else "Other"
+        goal = goal if goal in SP.GOALS else "free"
+        self.end_episode(time.time(), learn_base_rate=False) if self.episode else None
+        self.session = None
+        w = SP.Workout(activity, goal, rest, hrmax, self.female())
+        w.hrmax0 = hrmax
+        self.workout, self.coach_seen = w, {}
+        self.coach_msgs = []
+        zs = SP.zones(rest, hrmax)
+        trace(self.kind, "sports", f"Workout started: {activity} ({SP.GOALS[goal][0]})", {
+            "resting HR (your Bayesian baseline)": rest, "max HR": f"{hrmax:.0f} (Tanaka 208 - 0.7 x age = {pred:.0f}, raised by your own peaks)",
+            "zones (Karvonen: rest + p x (max - rest))": [f"Z{z['zone']} {z['lo']}-{z['hi']}" for z in zs],
+            "stress popups": "paused during the workout", "flash": f">= {hrmax:.0f} bpm (your max) or <= {FLASH_LOW:g}"})
+        tgt = SP.GOALS[goal][1]
+        self.say(f"Workout started: {activity}. " + (f"Target zone {tgt}: {zs[tgt - 1]['lo']}-{zs[tgt - 1]['hi']} bpm. " if tgt else "")
+                 + "Stress popups are paused; I'll coach you on intensity.", speak=True, toast=True)
+
+    def coach_say(self, key, text, gap=45):
+        now = time.time()
+        if now - self.coach_seen.get(key, 0) < gap:
+            return
+        self.coach_seen[key] = now
+        self.coach_msgs = (self.coach_msgs + [{"t": now, "text": text}])[-8:]
+        trace(self.kind, "coach", text, {"rule": key}, store=True)
+        self.say(text, speak=True, toast=True)
+
+    def workout_step(self, bpm, now, sh, active):
+        w = self.workout
+        w.add(now, bpm, {"rmssd": sh.get("rmssd"), "sdnn": sh.get("sdnn")})
+        if not active:
+            return
+        if w.phase == "active":
+            live = w.live(now, list(STREAM["pts"]), self.mu)
+            c = SP.coach(live)
+            if c:
+                self.coach_say(*c)
+            u = SP.unusual(live, self.workouts, w.activity)
+            if u:
+                self.coach_say(u[0], u[1], gap=120)
+        elif w.phase == "done":
+            self.finish_workout()
+
+    def stop_workout(self):
+        w = self.workout
+        if not w or w.stop_t:
+            return
+        w.stop(time.time())
+        trace(self.kind, "sports", "Workout stopped: measuring recovery for 2 minutes", {
+            "HR at stop (median of last 10 s)": w.stop_hr, "duration s": round(w.duration()), "TRIMP": round(w.trimp, 1)})
+        self.say(f"Nice work. Now stand or sit still for 2 minutes: I'm measuring how fast your heart recovers "
+                 f"(it was {w.stop_hr:.0f} bpm).", speak=True, toast=True)
+
+    def finish_workout(self, cancelled=False):
+        w = self.workout
+        if not w:
+            return
+        if not w.stop_t:
+            w.stop(time.time())
+        self.workout = None
+        if cancelled or w.duration() < 20:
+            self.say("Workout ended (too short to analyse).", toast=True)
+            return
+        summ = w.summary()
+        past = list(self.workouts)
+        self.workouts = (self.workouts + [summ])[-200:]
+        ins = self.insights(summ, past)
+        summ["insights"] = ins
+        self.last_insights = ins
+        STORE.put("events", (time.time(), self.kind, "workout", w.activity, json.dumps(_clean(summ))))
+        trace(self.kind, "sports", "Workout summary and insights", {**{k: summ[k] for k in (
+            "activity", "duration_s", "avg", "max", "trimp", "hrr60", "hrr120", "drift", "rmssd", "sdnn")}, "insights": ins})
+        first = ins["recovery"][0] if ins["recovery"] else ""
+        self.say(f"Workout saved: {summ['duration_s'] // 60} min {w.activity.lower()}, average {summ['avg']:.0f} bpm, "
+                 f"training load {summ['trimp']:.0f}. {first}", speak=True, toast=True)
+        self.save()
+
+    def insights(self, w, past):
+        L, load_msg = SP.load_insight(self.workouts)
+        return {"recovery": SP.recovery_insight(w, past, SP.rest_trend(self.rest_log)),
+                "progress": SP.progress_insight(w, past), "load": load_msg}
+
+    def add_sample_history(self):
+        rest, hrmax, _ = self.hr_limits()
+        sim = SP.simulated_history(rest, hrmax, female=self.female())
+        self.workouts = sorted([x for x in self.workouts if not x.get("simulated")] + sim, key=lambda x: x["t"])
+        day = 86400
+        base = [x for x in self.rest_log]
+        if len(base) < 3:
+            self.rest_log = [(time.time() - d * day, round(rest + 0.04 * d + random.gauss(0, 0.6), 1)) for d in range(21, 0, -1)] + base
+        trace(self.kind, "sports", "Added SIMULATED workout history (clearly labelled)", {"workouts": len(sim)})
+        self.say(f"Added {len(sim)} simulated workouts from the last 3 weeks (marked 'sim') so the progress and "
+                 "load features have something to compare with.", toast=True)
+        self.save()
+
+    def sports_view(self):
+        rest, hrmax, pred = self.hr_limits()
+        now = time.time()
+        L, load_msg = SP.load_insight(self.workouts)
+        hist = [{k: w.get(k) for k in ("t", "activity", "duration_s", "avg", "max", "trimp", "hrr60", "hrr120", "drift",
+                                        "rmssd", "zone_secs", "simulated")} for w in self.workouts[-12:]]
+        last = self.workouts[-1] if self.workouts else None
+        return {"rest": rest, "hrmax": hrmax, "pred": pred, "zones": SP.zones(rest, hrmax),
+                "activities": SP.ACTIVITIES, "goals": {k: v[0] for k, v in SP.GOALS.items()},
+                "live": self.workout.live(now, list(STREAM["pts"]), self.mu) if self.workout else None,
+                "coach": self.coach_msgs[-5:], "history": hist, "load": L, "load_msg": load_msg,
+                "rest_log": [[round((t - now) / 86400, 1), r] for t, r in self.rest_log[-30:]],
+                "rest_trend": SP.rest_trend(self.rest_log),
+                "insights": self.last_insights or (last.get("insights") if last else None),
+                "quality": SP.signal_quality(list(STREAM["pts"]), now)}
+
     # ------------------------------------------------------------------ episode / Bayes
     def base_rate(self):
         return A.normalize(dict(self.alpha))
@@ -767,7 +955,7 @@ class Engine:
            the control, or energising options for a spike."""
         a, bl = self.agent, self.memory.blocked
         ep = self.episode or {}
-        spike = ep.get("kind") == "spike"
+        spike = ep.get("kind") in ("spike", "support")
         tried = set(ep.get("tried", []))
         if a.last_exercise:
             tried.add(a.last_exercise)
@@ -786,6 +974,9 @@ class Engine:
         pref = [e for e in cand if e in self.preferred and e not in ids]
         if pref:
             ids.append(max(pref, key=score.get))
+        audio = [e for e in cand if a.exercises[e].get("audio") and e not in ids]
+        if audio and not any(a.exercises[e].get("audio") for e in ids):
+            ids.append(max(audio, key=score.get))           # one slot is always a sound option (best by Thompson)
         ids += [e for e in sorted(cand, key=score.get, reverse=True) if e not in ids][:3 - len(ids)]
         if self.episode:
             self.episode["shown"] += ids
@@ -796,16 +987,27 @@ class Engine:
             "relevance": "sum_h P(cause h) x P(good outcome | h, option)",
             "excluded (tried this alert / last tried)": sorted(tried) or "none", "skipped by you": list(bl) or "none",
             "from your own answers": [e for e in ids if e in self.preferred] or "none",
+            "sound option": next((e for e in ids if a.exercises[e].get("audio")), "none"),
             **{f"#{i + 1} {e}": f"Beta({a.bandit[e]['win']:g},{a.bandit[e]['loss']:g}) -> theta {theta[e]:.2f}, "
                                 f"relevance {rel[e]:.2f}, score {score[e]:.3f}" for i, e in enumerate(ids)}})
         return [{"id": e, "label": a.exercises[e]["label"], "type": a.exercises[e]["type"],
                  "secs": min(a.exercises[e].get("duration", 120), DEMO_SECS),
-                 "custom": bool(a.exercises[e].get("custom")), "preferred": e in self.preferred} for e in ids]
+                 "custom": bool(a.exercises[e].get("custom")), "preferred": e in self.preferred,
+                 "audio": a.exercises[e].get("audio")} for e in ids]
 
     def safety_reply(self, text, llm=None):
         warn = A.safety_check(text)
         if not warn and llm and llm.get("emergency"):
             warn = "That sounds like it could be serious. Please stop, sit down and get help."
+        if warn and AS.classify(text, llm)["intent"] == "medical":
+            warn = ("Please stop what you're doing and sit down. Chest pain, trouble breathing, fainting or weakness on one "
+                    "side can be serious: call 112 now, or ask someone nearby to call for you.")
+            self.tid += 1
+            self.cards = (self.cards + [{"id": self.tid, "type": "emergency", "level": "medical", "t": time.time()}])[-6:]
+            cat = next((w for w in AS._MEDICAL if w in text.lower()), "possible emergency symptom")
+            STORE.put("events", (time.time(), self.kind, "flag", "symptom", json.dumps({"category": cat, "pid": self.pid})))
+            self.say(warn, speak=True)
+            return True
         if warn:
             self.say(warn + " If this is an emergency, call 112 (India) or your local emergency number now.")
             return True
@@ -815,7 +1017,8 @@ class Engine:
         a = self.agent
         return {"phase": self.phase, "episode": self.episode and self.episode["kind"],
                 "bpm": round((self.em or {}).get("bpm") or 0), "baseline": round(self.mu),
-                "memory": "; ".join(self.memory.summary()[:4]),
+                "memory": "; ".join(self.memory.summary()[:4]), "name": self.name(),
+                "chat": [{"role": m["role"], "text": m["text"][:200]} for m in self.msgs[-8:]],
                 "options": {e: sp["label"][:70] for e, sp in a.exercises.items()} if a else {}}
 
     def user_text(self, text, llm=None):
@@ -825,6 +1028,19 @@ class Engine:
         self.msgs.append({"role": "user", "text": text})
         self.convo.append({"t": now, "type": self.phase, "a": text})
         STORE.put("messages", (now, self.kind, "user", text))
+        cls = AS.classify(text, llm)                     # safety and intent FIRST, for every message
+        if cls["risk"] != "none":
+            return self.handle_crisis(text, cls, llm)
+        if cls["risk"] == "none" and now - (self.safety_asked or 0) < 900:
+            if AS._YES.match(text):
+                self.safety_asked = 0
+                return self.handle_crisis(text, {**cls, "risk": "crisis", "intent": "crisis"}, llm)
+            if AS._NO.match(text):
+                self.safety_asked = 0
+                return self.chat(text, "Thank you for telling me, I'm relieved. It still sounds like things feel heavy right now. "
+                                       "Do you want to tell me what's been going on?")
+        if cls["intent"] == "fine" and self.episode and self.phase in ("checkin", "suggest"):
+            return self.dismiss("fine")
         excess = max(0.0, (recent_mean(3) or self.mu) - self.mu)
         notes = self.memory.ingest_text(text, now, current_excess=excess)
         if llm:
@@ -833,17 +1049,23 @@ class Engine:
         for ex in pen:
             if ex in a.bandit:
                 a.bandit[ex]["loss"] += 1
-        trace(self.kind, "input", f'User typed: "{text}"', {
+        trace(self.kind, "input", f"User sent a message {priv(text)}", {
             "phase when typed": self.phase, "understood by": f"LLM ({LLM.provider()}) + keyword rules" if llm else "keyword rules",
-            "LLM summary": (llm or {}).get("summary") or "-", "memory facts extracted": notes or "none",
+            "memory facts extracted": notes or "none",
             "options penalised (bandit loss +1)": pen or "none", "options blocked": list(self.memory.blocked) or "none",
             "expected rise now / in 1 h": [self.memory.offsets(now)["total"], self.memory.offsets(now + 3600)["total"]],
             "current excess over baseline": excess})
         if llm:
-            trace(self.kind, "llm", "LLM analysis (validated)", llm)
+            trace(self.kind, "llm", "LLM analysis (validated)",
+                  {k: v for k, v in llm.items() if k not in ("summary", "reply", "relief_idea")} if not SHOW_CHAT_IN_LOGS else llm)
         if self.safety_reply(text, llm):
             return
+        if self.phase == "monitoring" and not self.episode and cls["intent"] != "context":
+            if self.handle_intent(cls, text, notes, llm):
+                return
         lead = (llm.get("reply").strip() + " ") if llm and llm.get("reply") else ""
+        if cls["intent"] == "distress" and not lead:
+            lead = AS.distress_reply(cls["emotion"]).split(". ")[0] + ". "
         noted = (" Noted: " + "; ".join(notes) + ".") if notes else ""
         low = text.lower()
         moving = (llm or {}).get("is_physical_activity") or any(
@@ -887,7 +1109,7 @@ class Engine:
                 self.memory.likes.append(relief)
             return
         if self.phase == "running":
-            self.say(lead + "I've noted that." + noted + " Carry on; I'm watching your heart rate.")
+            self.say(lead + "Got it." + noted + " Carry on; I'm watching your heart rate.")
             return
         if relief:
             self.memory.likes.append(relief)
@@ -899,7 +1121,141 @@ class Engine:
                 if off["total"] >= 0.5 else ""
             self.say(lead + "Thanks, I'll remember that." + noted + tail)
         else:
-            self.say(lead or "Thanks for letting me know. I'm keeping an eye on your heart rate; tell me anytime how you feel.")
+            self.chat(text, lead or AS.companion_reply(text, self.name(), self.hr_word()))
+
+    def chat(self, text, fallback, prefix=""):
+        """Conversational reply: the compassionate LLM companion if a key is set (called by the server OUTSIDE the
+        lock), otherwise the built-in warm reply straight away."""
+        if HAS_LLM():
+            self.chat_pending = {"text": text, "fallback": fallback, "prefix": prefix}
+        else:
+            self.say(prefix + fallback)
+
+    def companion_context(self):
+        em, th = self.em or {}, self.thresholds() if self.ready else {}
+        bits = [f"name {self.name()}"] if self.name() else []
+        if em.get("bpm"):
+            bits.append(f"heart rate now {em['bpm']:.0f} bpm, usual {self.mu:.0f} ({self.hr_word()})")
+        if self.kind == "elder":
+            bits.append("older adult: speak slowly and simply")
+        if self.memory.likes:
+            bits.append("things that help them: " + ", ".join(self.memory.likes[-3:]))
+        return "; ".join(bits)
+
+    # ------------------------------------------------------------------ smarter chat
+    def notify_support(self):
+        return None                                      # Elder care overrides: tells the caregiver
+
+    def handle_crisis(self, text, cls, llm=None):
+        """Self-harm or suicide language: stop everything else, respond with care and helplines."""
+        now, level = time.time(), cls["risk"]
+        if level == "ask":
+            # unclear but worrying ("I'm going to jump"): ask directly, show helplines, escalate if they say yes
+            self.safety_asked = now
+            self.tid += 1
+            self.cards = (self.cards + [{"id": self.tid, "type": "helplines", "level": "concern", "t": now}])[-6:]
+            trace(self.kind, "safety", "Possibly worrying words: asked directly about self-harm", {"helplines": "shown"})
+            STORE.put("events", (now, self.kind, "flag", "safety", json.dumps({"level": "ask", "pid": self.pid})))
+            return self.say(AS.safety_question(self.name()), speak=True)
+        if self.episode:
+            self.episode_log("crisis", "")
+            self.end_episode(now, learn_base_rate=False)
+        self.session, self.sugg = None, []
+        notified = None
+        if level == "crisis":
+            self.crisis = {"t": now, "level": "crisis"}
+            self.memory.snooze_until = now + 1800        # no heart-rate popups for 30 minutes
+            notified = self.notify_support()
+        self.tid += 1
+        self.cards = (self.cards + [{"id": self.tid, "type": "helplines", "level": level, "t": now}])[-6:]
+        trace(self.kind, "safety", "Possible self-harm language: support and helplines shown", {
+            "level": level, "detected by": "keyword rules" + (" + LLM" if (llm or {}).get("self_harm_risk") in ("low", "high") else ""),
+            "heart-rate popups": "paused for 30 minutes" if level == "crisis" else "unchanged",
+            "caregiver told": notified or "no", "helplines": [h["number"] for h in AS.HELPLINES]})
+        STORE.put("events", (now, self.kind, "flag", "safety", json.dumps({"level": level, "pid": self.pid})))
+        self.say(AS.crisis_reply(self.name(), notified, level), speak=True)
+
+    def handle_intent(self, cls, text, notes, llm=None):
+        """Answers questions about your own data and responds to feelings, instead of a generic 'thanks'."""
+        it, a, now = cls["intent"], self.agent, time.time()
+        em = self.em or {}
+        bpm = em.get("bpm")
+        th = self.thresholds()
+        lead = (llm.get("reply").strip() + " ") if llm and llm.get("reply") else ""
+        name = self.name()
+        if it == "distress":
+            self.episode = {"kind": "support", "t0": now, "phys": {h: 1.0 for h in A.HYPOTHESES}, "z": {}, "text": [],
+                            "sessions": [], "tried": [], "shown": [], "rounds": 0, "c0": STREAM.get("count", 0),
+                            "bpm": bpm, "adj": em.get("adj"), "mu": self.mu, "relief_q": "What could help you feel a bit better?"}
+            if cls["emotion"] in ("anxious", "overwhelmed", "angry"):
+                self.episode["text"].append(A.normalize({"stress": 7, "caffeine": 1, "sleep_debt": 1, "dehydration": 1}))
+            self.recompute_belief(now)
+            self.sugg, self.phase = self.top3(), "suggest"
+            trace(self.kind, "chat", f"Feeling detected: {cls['emotion']}", {"response": "empathy + 3 calming options"})
+            self.chat(text, AS.distress_reply(cls["emotion"], name))
+            return True
+        if it == "ask_hr":
+            msg = (f"Your heart rate is {bpm:.0f} bpm right now. Your usual is {self.mu:.0f}; I check in above {th['high']:.0f} "
+                   f"or below {th['low']:.0f}." if bpm else "I don't have a reading yet. Is the band connected?")
+        elif it == "ask_baseline":
+            msg = (f"Your baseline (normal resting heart rate) is {self.mu:.0f} ± {self.sd():.0f} bpm, learned with a Bayesian update "
+                   f"from your calm readings. Your normal variation is about ±{th['spread']:.0f} bpm.")
+            if self.fitness and self.fitness.get("rest"):
+                msg += f" Your movement test measured {self.fitness['rest']['median']:.0f} bpm at rest."
+        elif it == "ask_helps":
+            tried = [(e, b) for e, b in a.bandit.items() if b["win"] + b["loss"] > 2 and not a.exercises[e].get("control")]
+            tried.sort(key=lambda x: -x[1]["win"] / (x[1]["win"] + x[1]["loss"]))
+            if tried:
+                parts = [f"{e.replace('_', ' ')} ({b['win'] / (b['win'] + b['loss']):.0%} after {b['win'] + b['loss'] - 2} tries)"
+                         for e, b in tried[:3]]
+                msg = "So far, what helps you most: " + ", ".join(parts) + "."
+            else:
+                msg = "I haven't learned that yet. Try a few options when I check in, and rate how you feel afterwards."
+            if self.preferred:
+                msg += " Your own favourites: " + ", ".join(a.exercises[e]["label"].split(":")[-1].strip() for e in self.preferred[:3]) + "."
+        elif it == "ask_why":
+            cause, p = a.top()
+            msg = (f"I check in when your heart rate stays above {th['high']:.0f} (your usual {self.mu:.0f} + "
+                   f"{th['delta']:.0f}) or below {th['low']:.0f} for {CONSEC} readings. Right now the most likely cause of your "
+                   f"spikes is {cause.replace('_', ' ')} ({p:.0%})" + self.evidence_sentence() + ".")
+        elif it == "ask_zones":
+            v = self.sports_view()
+            msg = ("Your heart-rate zones (from your resting " + f"{v['rest']:.0f} and max {v['hrmax']:.0f} bpm): "
+                   + "; ".join(f"Z{z['zone']} {z['name']} {z['lo']}-{z['hi']}" for z in v["zones"]) + ".")
+        elif it == "ask_load":
+            v = self.sports_view()
+            msg = (f"Training load: {v['load']['acute']:.0f} this week vs {v['load']['chronic']:.0f} usual per week. "
+                   + v["load_msg"][0]) if self.workouts else "No workouts yet. Start one in the Sports tab."
+        elif it == "ask_recovery":
+            w = self.workouts[-1] if self.workouts else None
+            msg = (f"Last workout: HRR60 {w.get('hrr60') or '-'} and HRR120 {w.get('hrr120') or '-'} bpm. "
+                   + SP.recovery_insight(w, self.workouts[:-1], SP.rest_trend(self.rest_log))[0]) if w else                 "I measure recovery for 2 minutes after a workout. Do one in the Sports tab."
+        elif it == "ask_stress":
+            d = STREAM.get("display") or {}
+            msg = (f"Your stress index is {em.get('stress', 0):.0f}/100 and RMSSD about {d.get('rmssd', 0):.0f} ms "
+                   "(higher RMSSD usually means more relaxed).")
+        elif it == "help":
+            msg = AS.help_reply()
+        elif it == "greeting":
+            msg = f"Hi{' ' + name if name else ''}! " + (f"Your heart rate is {bpm:.0f} bpm and looks normal. " if bpm and th["low"] < bpm < th["high"]
+                                                       else "") + "Tell me how you're feeling, or ask me anything about your heart rate."
+        elif it == "thanks":
+            msg = "You're very welcome. I'm right here whenever you want to talk."
+        elif it == "fine":
+            msg = (f"I'm glad to hear that{', ' + name if name else ''}. " + (f"Your heart rate looks settled too ({bpm:.0f} bpm). "
+                   if bpm and th["low"] < bpm < th["high"] else "") + "Anything on your mind today?")
+        elif it == "medical":
+            return False
+        else:
+            return False
+        if notes:
+            msg += " Noted: " + "; ".join(notes) + "."
+        trace(self.kind, "chat", f"Answered: {it}", {"question": priv(text)})
+        if it in ("greeting", "thanks", "fine"):
+            self.chat(text, msg)
+        else:
+            self.say(msg)
+        return True
 
     def match_option(self, text, llm=None):
         """Which existing option does the user's own idea correspond to?"""
@@ -935,7 +1291,7 @@ class Engine:
         if ex not in self.preferred:
             self.preferred.append(ex)
         self.memory.likes.append(idea)
-        trace(self.kind, "relief", f'Your own calming idea: "{idea}"', {"result": how,
+        trace(self.kind, "relief", f"Your own calming idea {priv(idea)}", {"result": how,
               "stored": "memory.likes + options list (kept after restart)"})
         self.sugg = [x for x in self.sugg if x["id"] != ex]
         self.sugg.insert(0, {"id": ex, "label": a.exercises[ex]["label"], "type": a.exercises[ex]["type"],
@@ -1000,38 +1356,32 @@ class Engine:
         made += [c["name"] for c in (self.plan or {}).get("custom", []) if c["name"] in a.exercises and c["name"] not in made]
         self.preferred = made
         trace(self.kind, "profile", "Your onboarding answers became your first-choice options", {
-            "answers": [t for t in txt[:5] if t], "options (offered first, bandit prior at least Beta(2,1))": made})
+            "answers": f"{len([t for t in txt[:5] if t])} answers (private)", "options (offered first, bandit prior at least Beta(2,1))": made})
 
     def dismiss(self, reason="later"):
-        """'I'm fine now' = this heart rate is normal for me -> Bayesian baseline update with this alert's readings.
-           'Not now' = busy -> no learning, no new popup for 3 minutes."""
+        """'I'm fine' or 'Not now': close the check-in WITHOUT learning anything from it.
+           People skip a check-in for many reasons (busy, driving, can't talk), so a dismissed alert is never
+           treated as proof that this heart rate is normal. The baseline keeps learning only from calm readings."""
         now = time.time()
         ep = self.episode or {}
         self.session = None
         if reason == "fine" and ep:
-            n_alert = max(STREAM.get("count", 0) - ep.get("c0", 0) + 1, 1)
-            pts = [b - self.memory.offsets(t)["total"] for t, b in list(STREAM["pts"])[-n_alert:]]
-            mu0 = self.mu
-            self.var = max(self.var, self.obs_var)       # change point: the person says their normal has changed
-            for x in pts[-12:]:
-                pp, op = 1 / self.var, 1 / self.obs_var
-                self.mu = (pp * self.mu + op * x) / (pp + op)
-                self.var = max(1 / (pp + op) + 0.05, 2.0)
-            trace(self.kind, "baseline", "You said you're fine: these readings are normal for you", {
-                "readings used": len(pts[-12:]), "baseline before -> after": [mu0, self.mu],
-                "rule": "change point: prior variance reset to the reading variance, then Normal-Normal update with this alert's readings", "new zone": [LOW_LIMIT, self.thresholds()["high"]]})
-            self.say(f"Okay, glad you're fine. I've learned that this is normal for you: baseline {mu0:.0f} -> {self.mu:.0f} bpm.", toast=True)
+            self.memory.snooze_until = now + 300
+            self.say(AS.fine_reply(self.name(), support=ep.get("kind") == "support"), toast=True)
         else:
             self.memory.snooze_until = now + 180
-            self.say("Okay, I'll leave it for now and won't ask again for 3 minutes. I'm still watching your heart rate.", toast=True)
+            self.say("No problem, I'll leave you be for a few minutes. I'm still keeping an eye on things.", toast=True)
         self.episode_log("dismissed_" + reason, "")
-        trace(self.kind, "episode", f"Popup closed by the user ({reason})", {"phase": self.phase})
+        trace(self.kind, "episode", f"Popup closed by the user ({reason}): nothing learned from it", {
+            "phase": self.phase, "snoozed for": "5 min" if reason == "fine" else "3 min",
+            "baseline": "unchanged (only calm readings move it)"})
         self.end_episode(now, learn_base_rate=False)
 
     def episode_log(self, how, text):
         ep = self.episode or {}
         STORE.put("events", (time.time(), self.kind, "episode_end", how,
-                             json.dumps(_clean({"kind": ep.get("kind"), "answer": ep.get("answer"), "text": text,
+                             json.dumps(_clean({"kind": ep.get("kind"), "answer": priv(ep.get("answer")) if ep.get("answer") else None,
+                                                "text": priv(text) if text else "",
                                                 "belief": self.agent.belief if self.agent else None, "pid": self.pid}))))
 
     def evidence_sentence(self):
@@ -1052,9 +1402,10 @@ class Engine:
         if s is None:
             sp = self.agent.exercises[ex_id]
             s = {"id": ex_id, "label": sp["label"], "secs": min(sp.get("duration", 120), DEMO_SECS)}
+        s = dict(s, audio=self.agent.exercises[ex_id].get("audio"))
         now = time.time()
         sb = recent_mean(5, self) or self.mu
-        self.session = dict(ex=s["id"], label=s["label"], secs=s["secs"], t0=now, start_bpm=sb, peak=sb)
+        self.session = dict(ex=s["id"], label=s["label"], secs=s["secs"], t0=now, start_bpm=sb, peak=sb, audio=s.get("audio"))
         self.phase = "running"
         self.say(f"Starting: {s['label']}. I'm watching your heart rate throughout.", speak=True)
 
@@ -1071,9 +1422,9 @@ class Engine:
             if kind == "activating":
                 i = int(np.argmax(seq))
                 rec = seq[i:] if len(seq) - i >= 4 else seq[-4:]
-                hr = {"baseline_series": base_seq, "peak": max(seq), "recovery_series": rec}
+                hr = {"baseline_series": base_seq, "session_series": seq, "recovery_series": rec, "dt_sec": 1.0}
             else:
-                hr = {"baseline_series": base_seq, "session_series": seq}
+                hr = {"baseline_series": base_seq, "session_series": seq, "dt_sec": 1.0}
         else:
             hr = ({"baseline": ses["start_bpm"], "peak": max(ses["peak"], ses["start_bpm"] + 1), "recovery": after}
                   if kind == "activating" else {"baseline": ses["start_bpm"], "after": after})
@@ -1084,8 +1435,8 @@ class Engine:
         f0 = e["features"]
         trace(self.kind, "session", f"Session result: {ses['ex']} -> {outcome}", {
             "readings used": [len(base_seq), len(seq)] if len(seq) >= 6 else "too short: used before/after averages",
-            "8 features": {k: f0.get(k) for k in ("rmssd_delta", "rsa_amp", "recovery_tau", "drift_slope", "samp_en",
-                                                   "baevsky_si", "sd2_sd1", "dc_delta")},
+            "8 macro-BPM features": {k: f0.get(k) for k in F8},
+            "labelling rule": f0.get("rule"),
             "labelling rule": f0.get("rule", "simple drop thresholds"),
             "outcome likelihood row P(outcome | cause)": {h: prior_table[h][outcome] for h in A.HYPOTHESES},
             "belief before -> after": [e["prior"], e["posterior"]],
@@ -1114,8 +1465,9 @@ class Engine:
         f = e["features"]
         feat_txt = ""
         if f.get("has_stream"):
-            feat_txt = (f" Your autonomic markers: RMSSD {f['rmssd_delta']:+.1f} ms, breathing wave {f['rsa_amp']:.1f} bpm, "
-                        f"stress index {f['baevsky_si']:.0f}.")
+            feat_txt = (f" Your heart rate changed by {f['baseline_dev']:+.0f} bpm and was "
+                        f"{'falling' if f['hr_slope'] < -0.5 else 'rising' if f['hr_slope'] > 0.5 else 'steady'}"
+                        f" ({f['hr_slope']:+.1f} bpm per minute).")
         msg = (f"{ses['ex'].replace('_', ' ').capitalize()} gave a '{outcome.replace('_', ' ')}' response "
                f"(adjusted heart rate {ses['start_bpm']:.0f} to {after:.0f} bpm, you felt {felt}/10).{feat_txt} "
                + ("This works well for you, so I've moved it up your list. " if r > 0.5 else
@@ -1131,14 +1483,14 @@ class Engine:
             self.sugg, self.phase = self.top3(), "suggest"
 
     # ------------------------------------------------------------------ setup / persistence
-    def setup(self, d):
+    def setup(self, d, llm=True):
         ans = d.get("answers", [])
         g = lambda i: [ans[i]["a"]] if len(ans) > i and ans[i].get("a") else []
         prof = P.UserProfile(name=d["name"], gender=d.get("sex", ""), age=int(d.get("age") or 0),
                              activity_level=d.get("activity", "moderate"), relaxers=g(0) + g(2) + g(3) + g(4),
                              happy_triggers=g(1))
         uniform = A.normalize({h: 1.0 for h in A.HYPOTHESES})
-        agent, plan = P.build_personal_agent(prof, uniform, llm_fn=plan_llm())
+        agent, plan = P.build_personal_agent(prof, uniform, llm_fn=plan_llm() if llm else None)
         age_shift = float(np.clip((prof.age - 27.0) * 0.15, -3.0, 5.0)) if prof.age else 0.0
         act = {"low": 4.0, "moderate": 0.0, "high": -5.0}[ACT[prof.activity_level]]
         self.profile, self.agent, self.plan, self.phase = d, agent, plan, "monitoring"
@@ -1164,8 +1516,53 @@ class Engine:
         P.apply_profile(agent, prof, d["plan"])
         return agent
 
+    def upgrade_plan_async(self, d):
+        """After a fast setup, ask the LLM for personal options in the background (if a key is set)."""
+        if not HAS_LLM():
+            return
+
+        def run():
+            try:
+                if self.kind == "elder":
+                    agent, plan = E.build_elder_agent(d, llm_fn=plan_llm())
+                else:
+                    ans = d.get("answers", [])
+                    g = lambda i: [ans[i]["a"]] if len(ans) > i and ans[i].get("a") else []
+                    prof = P.UserProfile(name=d["name"], gender=d.get("sex", ""), age=int(d.get("age") or 0),
+                                         activity_level=d.get("activity", "moderate"),
+                                         relaxers=g(0) + g(2) + g(3) + g(4), happy_triggers=g(1))
+                    agent, plan = P.build_personal_agent(prof, A.normalize({h: 1.0 for h in A.HYPOTHESES}), llm_fn=plan_llm())
+                if plan.get("source") != "llm":
+                    return
+                with L:
+                    if self.profile is not d or self.episode or self.session:
+                        return                              # profile changed or busy: keep the rule-based plan
+                    self.agent, self.plan = agent, plan
+                    self.adopt_answers(d.get("answers", []), elder=self.kind == "elder")
+                    self.save()
+                    trace(self.kind, "profile", "Personal options added by the LLM (in the background)",
+                          {"options": [c["name"] for c in plan.get("custom", [])]})
+                push()
+            except Exception as ex:
+                LOG.info(f"background plan failed: {ex}")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def set_privacy(self, share=None, theme=None):
+        if self.profile is None:
+            return
+        if share is not None:
+            self.profile["share_doctor"] = bool(share)
+            trace(self.kind, "privacy", "Doctor sharing " + ("ON" if share else "OFF"), {"by": "the user"})
+        if theme:
+            self.profile["theme"] = str(theme)[:20]
+        self.save()
+
+    def shares(self):
+        return bool((self.profile or {}).get("share_doctor", True))
+
     def fname(self):
-        return os.path.join(HERE, "user_data.json" if self.kind == "general" else "elder_data.json")
+        return os.path.join(DATA, "user_data.json" if self.kind == "general" else "elder_data.json")
 
     def save(self):
         a = self.agent
@@ -1177,7 +1574,8 @@ class Engine:
              "memory": self.memory.to_dict(), "mu_history": list(self.mu_hist), "last_exercise": a.last_exercise,
              "obs_var": self.obs_var, "nig": [self.nig_a, self.nig_b], "fitness": self.fitness, "profile_id": self.pid,
              "cuts": a.cuts, "preferred": self.preferred, "past_answers": self.past_answers,
-             "labels": {e: sp["label"] for e, sp in a.exercises.items()}}
+             "labels": {e: sp["label"] for e, sp in a.exercises.items()},
+             "workouts": self.workouts, "rest_log": self.rest_log}
         d.update(self.extra_save())
         tmp = self.fname() + ".tmp"
         with open(tmp, "w") as f:
@@ -1220,6 +1618,8 @@ class Engine:
                     a.exercises[e]["label"] = lab
             self.preferred = [e for e in d.get("preferred", []) if e in a.exercises]
             self.past_answers = [tuple(x) for x in d.get("past_answers", [])]
+            self.workouts = d.get("workouts", [])
+            self.rest_log = [tuple(x) for x in d.get("rest_log", [])]
             self.warm = WARMUP
             self.extra_restore(d)
             self.say(f"Welcome back, {self.name()}. I restored your baseline ({self.mu:.0f} bpm), your solution "
@@ -1244,7 +1644,7 @@ class Engine:
                            for e in a.exercises), key=lambda r: -r["p"])
         ses = self.session
         log = [{**{k: v for k, v in e.items() if k != "features"}, "f": {k: e["features"].get(k) for k in
-               ("rmssd_delta", "rsa_amp", "baevsky_si", "sd2_sd1", "dc_delta", "samp_en", "drift_slope", "recovery_tau")}}
+               F8 + ("rmssd_delta", "baevsky_si")}}
                for e in (a.log[-40:] if a else [])]
         rep = None
         if a and a.log:
@@ -1260,7 +1660,7 @@ class Engine:
                     base_rate=self.base_rate(), memory=self.memory.summary(now),
                     k_caf=[round(self.memory.k_caffeine(), 2), round(math.sqrt(self.memory.k_var), 2), self.memory.k_obs],
                     episode=None if not self.episode else {"kind": self.episode["kind"], "z": self.episode["z"]},
-                    session=None if not ses else dict(ex=ses["ex"], label=ses["label"], secs=ses["secs"],
+                    session=None if not ses else dict(ex=ses["ex"], label=ses["label"], secs=ses["secs"], audio=ses.get("audio"),
                                                       left=max(0, ses["secs"] - (now - ses["t0"]))),
                     mu_hist=[[round(t - now), m] for t, m in list(self.mu_hist)[-200:]],
                     plan=self.plan and self.plan.get("source"), report=rep, norms=HV.norms(prof.get("age")),
@@ -1268,7 +1668,10 @@ class Engine:
                     toasts=self.toasts[-6:], fitness=self.fitness, pid=self.pid,
                     ep=None if not self.episode else {k: self.episode.get(k) for k in ("kind", "bpm", "adj", "mu", "t0", "answer",
                                                                                           "question", "chips", "relief_q", "rounds")},
-                    warming=self.warm, preferred=self.preferred)
+                    warming=self.warm, preferred=self.preferred, sports=self.sports_view() if self.ready else None,
+                    crisis=self.crisis if self.crisis_active() else None, cards=self.cards[-4:],
+                    helplines=AS.HELPLINES, alerts=self.alert_status(), theme=prof.get("theme"), share=self.shares(),
+                    sex=prof.get("sex"), activity=prof.get("activity"))
 
 
 # =====================================================================================================
@@ -1289,8 +1692,8 @@ class ElderEngine(Engine):
         p = self.profile or {}
         return [x for x in (p.get("cg_phone"), p.get("cg2_phone"), p.get("hosp_phone")) if x]
 
-    def setup(self, d):
-        agent, plan = E.build_elder_agent(d, llm_fn=plan_llm())
+    def setup(self, d, llm=True):
+        agent, plan = E.build_elder_agent(d, llm_fn=plan_llm() if llm else None)
         conds = " ".join(d.get("conditions", [])).lower()
         feat = {"age": d.get("age"), "female": 1 if str(d.get("sex", "")).lower().startswith("f") else 0,
                 "activity": d.get("activity", "light"), "beta_blocker": 1 if "beta" in conds else 0,
@@ -1357,7 +1760,8 @@ class ElderEngine(Engine):
                 if abs(bpm - med) >= E.SHIFT_BPM:
                     self.shift_t = now
                     self.say(E.SHIFT_DROP_CUE if bpm < med else E.SHIFT_RISE_CUE, speak=True, urgent=True)
-            self.crit_hi = self.crit_hi + 1 if bpm >= E.CRIT_HIGH else 0
+            hi_line = self.workout.hrmax0 if self.workout is not None else E.CRIT_HIGH   # exercise raises the line
+            self.crit_hi = self.crit_hi + 1 if bpm >= hi_line else 0
             self.crit_lo = self.crit_lo + 1 if bpm <= E.CRIT_LOW else 0
             if not self.emergency and now - self.em_end > REARM_SECS:
                 if self.crit_hi >= 3 or (bpm >= E.CRIT_VERY_HIGH and self.crit_hi >= 2):
@@ -1380,6 +1784,18 @@ class ElderEngine(Engine):
             return ("Your pulse is lower than usual. Please sit or lie down with your feet up. " + base.split(". ", 1)[-1]
                     + " Did you just stand up, or do you feel dizzy?")
         return base
+
+    def notify_support(self):
+        p = self.profile or {}
+        if not self.contacts():
+            return None
+        cg = p.get("cg_name") or "your caregiver"
+        t = (f"AuraLoop: {self.name()} said something that suggests they may be going through a very hard time emotionally. "
+             "Please call or visit them now. If you think they are in danger, call 112. Tele-MANAS (14416) can also advise you.")
+        entry = {"t": time.time(), "level": "support", "text": t, "results": "sending..."}
+        self.alerts.append(entry)
+        N.send_async(t, self.contacts()[:2], "support", call=False, done=lambda r: (entry.__setitem__("results", r), push()))
+        return cg
 
     def safety_reply(self, text, llm=None):
         k = E.red_flag(text) or ("help" if llm and llm.get("emergency") else None)
@@ -1611,7 +2027,7 @@ ENG = {"general": Engine("general"), "elder": ElderEngine("elder")}
 ACTIVE = ["general"]
 
 
-MODE_FILE = os.path.join(HERE, "mode.json")
+MODE_FILE = os.path.join(DATA, "mode.json")
 
 
 def set_mode(m):
@@ -1638,6 +2054,13 @@ def ingest(bpm, ts=None, source="phone"):
         now = t if abs(t - real) < 120 else real          # ignore a phone clock that is far off
     with L:
         S = STREAM
+        if source == "phone":
+            S["ext_ever"] = True
+            if S["sim"] in SIM_AUTO_CALM:
+                S["sim"] = "calm"                         # real band data arrived: end any demo scenario
+        # test readings and (once a real band is in use) demo readings are shown and can raise alerts,
+        # but never move your learned baseline
+        S["learn"] = source not in ("test",) and not (source == "demo" and S.get("ext_ever"))
         if S["last_t"] and now <= S["last_t"]:
             now = S["last_t"] + 0.01                      # keep the stream time-ordered
         S["pts"].append((now, bpm))
@@ -1792,6 +2215,7 @@ def snapshot():
     return dict(active=ACTIVE[0], ip=f"{IP}:{PORT}", sim=S["sim"], llm=LLM.status(), m=S.get("display") or S["shared"],
                 spec_est=spec_est, poin_est=poin_est,
                 live=bool(S["last_t"] and now - S["last_t"] < 30), ext=now - S["ext"] < PHONE_HOLD_SECS,
+                ext_ever=bool(S.get("ext_ever")), band_age=round(now - S["ext"]) if S["ext"] else None,
                 beats=beats(now), series=[[round(x - now, 1), b] for x, b in S["pts"] if x >= now - 90],
                 hist=[{**x, "t": round(x["t"] - now)} for x in list(S["hist"])[-450:]],
                 spec=spec, poin=poin, ref=ref_for(age), age=age,
@@ -1819,11 +2243,21 @@ def push():
             q.put(data)
 
 
+SIM_AUTO_CALM = ("veryhigh", "verylow", "critical")     # demo scenarios that end by themselves
+SIM_AUTO_SECS = int(os.environ.get("SIM_AUTO_SECS", 60))
 SIM_TARGETS = {"calm": 72, "drop": 58, "critical": 112, "verylow": 47, "veryhigh": 108}
 STAGE_TARGETS = {"rest": 72, "walk": 92, "run": 122, "recover": 76}
 
 
 def sim_target(eng, mode):
+    w = eng.workout
+    if w is not None and mode == "calm":
+        if w.stop_t:                                                     # recovery: fall back towards rest
+            return w.rest + 8, 1.0
+        el = time.time() - w.t0
+        pct = {"easy": 0.65, "tempo": 0.75, "intervals": 0.87 if int(el // 45) % 2 else 0.62, "free": 0.72}.get(w.goal, 0.7)
+        pct = min(pct, 0.40 + 0.35 * el / 60) if el < 60 else pct + 0.0006 * (el - 60)   # warm-up, then slow drift
+        return w.rest + pct * (w.hrmax0 - w.rest), 3.0
     st = eng.training_stage_name() if eng.training else None
     if st and mode == "calm":
         return STAGE_TARGETS[st], (1.2 if st == "recover" else 5)     # recovery falls gradually
@@ -1840,6 +2274,8 @@ def loop():
             with L:
                 eng = active()
                 b = None
+                if STREAM["sim"] in SIM_AUTO_CALM and now - STREAM.get("sim_t", now) > SIM_AUTO_SECS:
+                    STREAM["sim"] = "calm"                # "Very high"/"Very low" last about a minute
                 if eng.ready and S_ok_sim(now):
                     tgt, down = sim_target(eng, STREAM["sim"])
                     if tgt is not None:

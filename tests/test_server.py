@@ -28,7 +28,8 @@ def test_full_backend_flow():
         assert "outcome" in out and 0 <= out["reward"] <= 1
         st = c.get("/state").json()
         assert st["log"] and st["history"]
-        kinds = {e["kind"] for e in c.get("/api/trace").json()}
+        assert c.get("/api/trace").status_code == 403          # trace is doctor-only now (and never includes chat)
+        kinds = {e["kind"] for e in C.TRACE}
         assert {"input", "episode", "bayes", "suggest", "session"} <= kinds
         c.post("/api/training/start", json={"minutes": 1, "calib_min": 0.5})
         assert C.ENG["general"].training is not None
@@ -36,6 +37,6 @@ def test_full_backend_flow():
         assert C.ENG["general"].last_training["stopped early"] is True
         time.sleep(1.2)                              # let the writer thread flush
         assert C.STORE.counts()["readings"] >= 35
-        assert "text" in c.get("/api/export?table=messages").headers["content-type"]
+        assert c.get("/api/export?table=messages").status_code == 403   # conversations are never exported
         assert c.get("/").status_code == 200
         assert c.get("/api/ping").json()["ok"] is True

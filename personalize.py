@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import auraloop as A
 
-ACTIVITY_LEVELS = ["sedentary", "light", "moderate", "active"]
+ACTIVITY_LEVELS = ["sedentary", "light", "moderate", "active", "athlete"]
 
 # Fitter people recover faster, so 'fast' is a higher bar for them. Sedentary people
 # get a lower bar so their normal recovery is not called 'slow'.
@@ -25,6 +25,7 @@ CUTS_BY_ACTIVITY = {
     "light":     {"act_fast": 0.65, "act_mod": 0.35},
     "moderate":  {"act_fast": 0.70, "act_mod": 0.40},
     "active":    {"act_fast": 0.75, "act_mod": 0.45},
+    "athlete":   {"act_fast": 0.78, "act_mod": 0.48},
 }
 
 MAX_CUSTOM = 3
@@ -54,9 +55,12 @@ class UserProfile:
 # Built-in solutions the user's own words can boost (see A.EXERCISES), plus a catalog of
 # extra personal ones for things the built-in menu does not cover.
 BUILTIN_KEYWORDS = {
-    "music": ["music", "song", "listen"],
+    "breathing": ["breath", "pranayama", "inhale"],
+    "music": ["music", "song", "listen", "playlist", "lofi", "piano"],
     "journaling": ["journal", "write", "diary"],
-    "social_call": ["friend", "family", "talk", "call", "chat"],
+    "social_call": ["friend", "family", "talk", "call", "chat", "mom", "dad"],
+    "cold_water_sip": ["cold water", "ice water", "sip"],
+    "face_splash": ["splash", "wash face", "cold face"],
     "stretching": ["stretch", "yoga"],
     "easy_walk": ["walk", "nature", "outside", "garden"],
     "pmr": ["massage", "muscle"],
@@ -75,6 +79,12 @@ CATALOG = [
      "Sip a warm caffeine-free tea slowly for 5 minutes.", "water"),
     (["dance"], "dance_song",
      "Dance to one favourite song (about 3 minutes), then rest.", "activity"),
+    (["shower", "bath"], "warm_shower",
+     "Take a quick warm or cool shower for about 3 minutes to reset.", "breathing"),
+    (["sketch", "draw", "doodle", "paint"], "sketching",
+     "Doodle or sketch freely on paper for 3 minutes.", "breathing"),
+    (["pushup", "push-up", "push up"], "pushups",
+     "Do 15-20 pushups or wall pushups, then sit quietly for 60 seconds.", "activity"),
 ]
 
 # weak control: sitting quietly. Used to check that things work better than doing nothing.

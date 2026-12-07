@@ -1,5 +1,10 @@
 # AuraLoop v5
 
+## Two dashboards (v8)
+**Patient app** (`http://localhost:8000/` on the laptop, the phone app's Dashboard tab, or the tunnel address): plain-language heart rate, a 15-minute chart with the usual range shaded, stress level, calm time, what helps, the Aura companion chat and a simple workout screen. Elder care keeps the big pulse, Get help and caregiver buttons. The demo buttons hide themselves once the watch has sent a reading. **Theme** changes the colours; **Settings** has doctor sharing, voice, mode and New user.
+
+**Doctor view** (`http://localhost:8000/doctor`, or `<tunnel address>/doctor`): enter the PIN shown in the server terminal (`Doctor view : ... PIN 123456`). Set `DOCTOR_PIN=` in `.env` to keep the same PIN between restarts. The doctor sees trends, the 8 macro-BPM parameters, episodes, what helps, fitness and data quality, each tagged measured / derived / estimate / pseudo. The doctor never sees conversations; if self-harm language came up, only "support shown" with a date appears. The patient can turn sharing off in Settings, and the doctor view then shows only that sharing is off.
+
 ## What's new in v5
 | You asked for | What it does now |
 |---|---|

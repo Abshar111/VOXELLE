@@ -4,12 +4,17 @@
   2) Add android:usesCleartextTraffic="true" to your existing <application ...> tag.
      Without it, Android 9+ blocks plain http:// and you get:
      "CLEARTEXT communication to 127.0.0.1 not permitted by network security policy".
-  3) Keep your own <activity> entry and package name.
+  3) Copy the <queries> block too (inside <manifest>, above <application>): Android 11+ needs it
+     so the in-app dashboard can use the phone's text-to-speech for spoken alerts.
+  4) Keep your own <activity> entry and package name.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- send readings to the laptop -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android 17+: REQUIRED to reach the laptop on Wi-Fi/hotspot (fixes ERR_LOCAL_NETWORK_PERMISSION_MISSING) -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- Bluetooth to the wristband: Android 12+ -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
@@ -24,6 +29,13 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
+    <!-- Dashboard tab: spoken alerts use the phone's text-to-speech engine -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
 
     <application
         android:usesCleartextTraffic="true"

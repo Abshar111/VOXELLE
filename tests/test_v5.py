@@ -28,7 +28,8 @@ def test_popup_flow_sensitivity_flash_and_relief():
         feed(c, [74, 75, 73, 74, 75, 74, 73, 74, 75, 74, 74])    # warm-up: 10 readings, learning only
         mu = g.mu
         th = g.thresholds()
-        assert abs(th["high"] - mu - 10) < 1e-6 and th["low"] == 50          # spike at baseline + 10, drop at 50
+        assert abs(th["high"] - mu - 10) < 1e-6                              # spike at baseline + 10
+        assert th["low"] == max(50, mu - max(C.DROP_DELTA, 2 * th["spread"]))  # drop 15 below baseline, never under 50
         feed(c, [round(mu + 11)])
         assert g.phase == "monitoring"                                       # 1 reading is not enough
         feed(c, [round(mu + 11)])

@@ -40,7 +40,7 @@ def test_no_nagging_when_resting_rate_is_simply_higher():
         assert popups == 0 and abs(g.mu - 86) < 3   # warm-up + robust Bayesian update learned 86
 
 
-def test_im_fine_teaches_the_baseline_and_popup_closes_itself():
+def test_im_fine_closes_popup_without_touching_the_baseline():
     with TestClient(server.app) as c:
         g = fresh(c)
         feed(c, [74] * 11)
@@ -48,7 +48,7 @@ def test_im_fine_teaches_the_baseline_and_popup_closes_itself():
         assert g.phase == "checkin"
         mu0 = g.mu
         c.post("/api/dismiss", json={"engine": "general", "reason": "fine"})
-        assert g.mu > mu0 + 3 and g.phase == "monitoring"       # 'normal for me' moved the baseline up
+        assert abs(g.mu - mu0) < 1e-6 and g.phase == "monitoring"   # a skipped popup is NOT proof it was normal
         g.last_alert, g.memory.snooze_until = 0, 0
         feed(c, [round(g.mu + 15)] * 2)
         assert g.phase == "checkin"

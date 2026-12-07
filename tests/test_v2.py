@@ -21,35 +21,28 @@ def test_all_8_features_extract_cleanly():
     assert feats["samp_en"] > 0
 
 
-def test_caffeine_blunted_vs_stress_vagal_shift():
-    # Same 5% BPM drop, but different autonomic signatures
-    base_seq = [80.0] * 30
-
-    # Stress release: 5% BPM drop + strong RSA wave & HRV rebound -> vagal_shift
-    stress_seq = [76.0 + 3.2 * math.sin(2 * math.pi * 0.1 * t) for t in range(60)]
-    lbl_stress, _, _ = A.label_session("calming", {"baseline_series": base_seq, "session_series": stress_seq})
-    assert lbl_stress == "vagal_shift"
-
-    # Caffeine: 5% BPM drop, but rigid metronomic HR (high Baevsky SI, flat RMSSD) -> blunted_drop
-    caff_seq = [76.0 + (0.1 if t % 2 == 0 else -0.1) for t in range(60)]
-    lbl_caff, _, feats_caff = A.label_session("calming", {"baseline_series": base_seq, "session_series": caff_seq})
-    assert feats_caff["baevsky_si"] > 200
-    assert lbl_caff == "blunted_drop"
+def test_macro_features_separate_strong_vs_blunted_calming():
+    # 8 macro-BPM features (features.py, valid for 30 s bands): a steady 10% fall with a clear downward slope
+    # is a strong calming response; a small flat 2.5% drop is a blunted one.
+    base = [80.0, 80.5, 79.5]
+    strong = {"baseline_series": base, "session_series": [78, 75, 73, 72], "dt_sec": 30}
+    lbl, drop, f = A.label_session("calming", strong)
+    assert f["hr_slope"] < -2 and f["pct_change"] < -6
+    assert lbl == "vagal_shift" and drop > 0.06
+    weak = {"baseline_series": base, "session_series": [78.2, 78.1, 78.0, 78.0], "dt_sec": 30}
+    lbl2, _, f2 = A.label_session("calming", weak)
+    assert lbl2 == "blunted_drop"
+    assert set(F.MACRO_KEYS) <= set(f2)
 
 
-def test_recovery_tau_separates_fast_vs_slow_recovery():
+def test_recovery_ratio_separates_fast_vs_slow_recovery():
     base_seq = [72.0] * 20
-    # Fast exponential decay (tau ~ 15s)
     fast_rec = [75.0 + 50.0 * math.exp(-t / 15.0) for t in range(60)]
-    lbl_fast, _, f_fast = A.label_session("activating", {"baseline_series": base_seq, "peak": 125.0, "recovery_series": fast_rec})
-    assert f_fast["recovery_tau"] < 25.0
-    assert lbl_fast == "fast"
-
-    # Sluggish decay (tau ~ 120s)
-    slow_rec = [75.0 + 50.0 * math.exp(-t / 120.0) for t in range(60)]
-    lbl_slow, _, f_slow = A.label_session("activating", {"baseline_series": base_seq, "peak": 125.0, "recovery_series": slow_rec})
-    assert f_slow["recovery_tau"] > 60.0
-    assert lbl_slow == "slow"
+    lbl_fast, ratio_fast, f_fast = A.label_session("activating", {"baseline_series": base_seq, "peak": 125.0, "recovery_series": fast_rec})
+    assert lbl_fast == "fast" and ratio_fast > 0.8
+    slow_rec = [75.0 + 50.0 * math.exp(-t / 240.0) for t in range(60)]
+    lbl_slow, ratio_slow, _ = A.label_session("activating", {"baseline_series": base_seq, "peak": 125.0, "recovery_series": slow_rec})
+    assert lbl_slow == "slow" and ratio_slow < 0.35
 
 
 def test_personalize_compatibility_and_accuracy():

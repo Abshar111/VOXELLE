@@ -1,21 +1,36 @@
 package com.example.myapplication; // <-- KEEP YOUR OWN PACKAGE NAME ON LINE 1
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.speech.tts.TextToSpeech;
 import android.text.Editable;
-import android.text.TextUtils;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.view.View;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -46,22 +61,31 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 
 /**
- * AuraLoop band bridge: wristband --Bluetooth--> this phone --USB cable--> laptop backend (server.py).
+ * AuraLoop band bridge + in-app dashboard.
+ *   wristband --Bluetooth--> this phone --network--> laptop backend (server.py)
  *
- * USB setup on the laptop (once per cable plug-in):  adb reverse tcp:8000 tcp:8000
- * Then the default address http://127.0.0.1:8000/biometrics reaches the laptop through the cable.
+ * Two tabs at the top:
+ *   BAND       connect the wristband, set the server address, test the connection, send a test BPM
+ *   DASHBOARD  the AuraLoop web app (index.html) in a WebView, loaded from the SAME server address
+ *
+ * Server address examples (type it once in the Band tab; the dashboard uses it too):
+ *   USB cable + "adb reverse tcp:8000 tcp:8000"   http://127.0.0.1:8000
+ *   laptop Mobile hotspot                         http://192.168.137.1:8000
+ *   Cloudflare tunnel                             https://xxxx.trycloudflare.com
+ * ("/biometrics" is added automatically for sending readings.)
  *
  * What it does for the backend:
- *  - asks the band for heart rate as often as the band allows (target: every few seconds), because the
- *    backend needs several readings per 30 s for RMSSD/stress, and 3 readings in a row to confirm a spike;
- *  - sends readings ONE AT A TIME, IN ORDER, with millisecond timestamps (the backend accepts ms);
- *  - keeps unsent readings in a queue while the cable/server is down and resends them (up to 60 s old);
- *  - reconnects to the band automatically and keeps the screen on so Android does not pause the app;
- *  - "Test server" calls GET /api/ping, which does NOT store a fake reading in your data.
+ *  - asks the band for heart rate as often as the band allows;
+ *  - sends readings ONE AT A TIME, IN ORDER, with millisecond timestamps, and queues them while offline;
+ *  - reconnects to the band automatically and keeps the screen on;
+ *  - "Test server connection" calls GET /api/ping (stores nothing);
+ *  - "Send test BPM" posts one reading (labelled source "test") so you can trigger popups/alerts on demand.
+ * The dashboard: helpline/ambulance buttons open the phone dialer, WhatsApp/web links open their apps,
+ * and spoken alerts use the phone's text-to-speech (Android's WebView has no built-in speech).
  */
 public class MainActivity extends AppCompatActivity implements MSCallbacks {
 
-    private static final String WRISTBAND_MAC = "BA:03:9C:36:DA:87";
+    private static final String DEFAULT_MAC = "BA:03:A4:69:4B:61";
     private static final String DEFAULT_URL = "http://127.0.0.1:8000/biometrics";
 
     private static final int DEFAULT_INTERVAL_S = 5;        // wanted gap between readings (editable on screen)
@@ -72,23 +96,41 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
     private static final int MIN_HR = 31, MAX_HR = 219;     // backend ignores <=30 and >=220 as noise
     private static final MediaType JSON_TYPE = MediaType.parse("application/json; charset=utf-8");
 
+    /** Gives the web page a working speechSynthesis that speaks through Android's TextToSpeech. */
+    private static final String SPEECH_SHIM =
+            "(function(){if(!window.AndroidTTS||window.__auraTTS)return;window.__auraTTS=1;" +
+            "window.SpeechSynthesisUtterance=function(t){this.text=t;this.rate=1;this.pitch=1;this.volume=1;this.voice=null};" +
+            "var s={speak:function(u){AndroidTTS.speak(String(u&&u.text||''),Number(u&&u.rate||1))}," +
+            "cancel:function(){AndroidTTS.stop()},getVoices:function(){return []},onvoiceschanged:null};" +
+            "try{Object.defineProperty(window,'speechSynthesis',{value:s,configurable:true,writable:true})}" +
+            "catch(e){window.speechSynthesis=s}})();";
+
     private MSSDK ms;
     private boolean sdkReady = false;
 
     private final OkHttpClient httpClient = new OkHttpClient.Builder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .writeTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
             .build();
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     // UI
     private TextView statusText, metricsText, serverText, logText;
-    private EditText urlInput, intervalInput;
-    private ScrollView logScroll;
+    private EditText urlInput, intervalInput, macInput, testBpmInput;
+    private ScrollView bandView;
+    private WebView webView;
+    private Button tabBand, tabDash, reloadBtn;
+    private boolean dashboardShown = false;
+    private String loadedDashUrl = null;
     private final ArrayDeque<String> logLines = new ArrayDeque<>();
 
+    // Speech for the dashboard
+    private TextToSpeech tts;
+    private volatile boolean ttsReady = false;
+
     // Band state (main thread)
+    private String wristbandMac = DEFAULT_MAC;
     private boolean isConnected = false;
     private boolean wantConnection = false;
     private boolean setupDone = false;            // band finished its connection flow
@@ -107,9 +149,6 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
     private Thread senderThread;
 
     // Checks once a second whether to ask the band for a new measurement.
-    // - If readings are flowing, it only asks again when the last one is older than the interval.
-    // - If a request got no answer, it waits MEASURE_TIMEOUT_MS before asking again
-    //   (re-asking too early can restart a measurement that is still running on the band).
     private final Runnable hrPollRunnable = new Runnable() {
         @Override
         public void run() {
@@ -131,9 +170,9 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         @Override
         public void run() {
             if (wantConnection && !isConnected && sdkReady && ms != null) {
-                log("Reconnecting to " + WRISTBAND_MAC + "...");
+                log("Reconnecting to " + wristbandMac + "...");
                 setStatus("Status: Reconnecting...");
-                ms.getBLEModule().connect(WRISTBAND_MAC);
+                ms.getBLEModule().connect(wristbandMac);
                 handler.postDelayed(this, 15000);          // try again if this attempt also fails
             }
         }
@@ -149,10 +188,32 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         SharedPreferences prefs = getSharedPreferences("auraloop", MODE_PRIVATE);
         serverUrl = normaliseUrl(prefs.getString("server_url", DEFAULT_URL));
         intervalMs = prefs.getLong("interval_ms", DEFAULT_INTERVAL_S * 1000L);
+        wristbandMac = prefs.getString("band_mac", DEFAULT_MAC);
 
+        // ---- top tab bar
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setPadding(16, 16, 16, 8);
+        tabBand = new Button(this);
+        tabBand.setText("Band");
+        tabDash = new Button(this);
+        tabDash.setText("Dashboard");
+        reloadBtn = new Button(this);
+        reloadBtn.setText("Reload");
+        tabBand.setOnClickListener(v -> showBand());
+        tabDash.setOnClickListener(v -> showDashboard(false));
+        reloadBtn.setOnClickListener(v -> showDashboard(true));
+        tabs.addView(tabBand, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        tabs.addView(tabDash, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        tabs.addView(reloadBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(tabs);
+
+        // ---- Band tab (scrollable)
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(40, 60, 40, 40);
+        layout.setPadding(40, 20, 40, 40);
 
         statusText = new TextView(this);
         statusText.setText("Status: Initializing...");
@@ -169,7 +230,7 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         serverText.setPadding(0, 0, 0, 20);
 
         TextView urlLabel = new TextView(this);
-        urlLabel.setText("Server address (USB: keep 127.0.0.1 and run adb reverse)");
+        urlLabel.setText("Server address (USB: http://127.0.0.1:8000 + adb reverse | laptop hotspot: http://192.168.137.1:8000 | tunnel: https://....trycloudflare.com)");
         urlInput = new EditText(this);
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setSingleLine(true);
@@ -200,6 +261,21 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
             }
         });
 
+        // Wristband MAC (saved on the phone)
+        TextView macLabel = new TextView(this);
+        macLabel.setText("Wristband MAC address");
+        LinearLayout macRow = new LinearLayout(this);
+        macRow.setOrientation(LinearLayout.HORIZONTAL);
+        macInput = new EditText(this);
+        macInput.setSingleLine(true);
+        macInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
+        macInput.setText(wristbandMac);
+        Button saveMacBtn = new Button(this);
+        saveMacBtn.setText("Save MAC");
+        saveMacBtn.setOnClickListener(v -> saveMac());
+        macRow.addView(macInput, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        macRow.addView(saveMacBtn);
+
         Button connectBtn = new Button(this);
         connectBtn.setText("Connect Wristband");
         connectBtn.setOnClickListener(v -> {
@@ -208,19 +284,39 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
                 return;
             }
             wantConnection = true;
-            log("Connecting directly to " + WRISTBAND_MAC + "...");
+            log("Connecting directly to " + wristbandMac + "...");
             setStatus("Status: Connecting...");
-            ms.getBLEModule().connect(WRISTBAND_MAC);
+            ms.getBLEModule().connect(wristbandMac);
         });
 
         Button testBtn = new Button(this);
         testBtn.setText("Test server connection");
         testBtn.setOnClickListener(v -> pingServer());
 
-        logScroll = new ScrollView(this);
+        // Test signal (one manual reading)
+        TextView testLabel = new TextView(this);
+        testLabel.setText("Test signal: BPM to send (31-219)");
+        LinearLayout testRow = new LinearLayout(this);
+        testRow.setOrientation(LinearLayout.HORIZONTAL);
+        testBpmInput = new EditText(this);
+        testBpmInput.setSingleLine(true);
+        testBpmInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        testBpmInput.setHint("e.g. 95");
+        Button sendTestBtn = new Button(this);
+        sendTestBtn.setText("Send test BPM");
+        sendTestBtn.setOnClickListener(v -> sendTestBpm());
+        testRow.addView(testBpmInput, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        testRow.addView(sendTestBtn);
+
+        Button openDashBtn = new Button(this);
+        openDashBtn.setText("Open dashboard");
+        openDashBtn.setOnClickListener(v -> showDashboard(false));
+
+        TextView logLabel = new TextView(this);
+        logLabel.setText("Log (newest first)");
+        logLabel.setPadding(0, 24, 0, 4);
         logText = new TextView(this);
         logText.setTextSize(12f);
-        logScroll.addView(logText);
 
         layout.addView(statusText);
         layout.addView(metricsText);
@@ -229,10 +325,37 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         layout.addView(urlInput);
         layout.addView(intervalLabel);
         layout.addView(intervalInput);
+        layout.addView(macLabel);
+        layout.addView(macRow);
         layout.addView(connectBtn);
         layout.addView(testBtn);
-        layout.addView(logScroll);
-        setContentView(layout);
+        layout.addView(testLabel);
+        layout.addView(testRow);
+        layout.addView(openDashBtn);
+        layout.addView(logLabel);
+        layout.addView(logText);
+
+        bandView = new ScrollView(this);
+        bandView.addView(layout);
+
+        // ---- Dashboard tab (WebView)
+        setupWebView();
+
+        FrameLayout content = new FrameLayout(this);
+        content.addView(bandView, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        content.addView(webView, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(content, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+        showBand();
+
+        tts = new TextToSpeech(this, status -> {
+            ttsReady = status == TextToSpeech.SUCCESS;
+            if (ttsReady) {
+                tts.setLanguage(new Locale("en", "IN"));
+            } else {
+                log("Text-to-speech unavailable: dashboard voice alerts will be silent.");
+            }
+        });
 
         startSender();
         handler.post(hrPollRunnable);
@@ -241,11 +364,140 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
         running = false;
         wantConnection = false;
         handler.removeCallbacksAndMessages(null);
         if (senderThread != null) senderThread.interrupt();
+        if (tts != null) tts.shutdown();
+        if (webView != null) webView.destroy();
+        super.onDestroy();
+    }
+
+    @SuppressWarnings("deprecation")
+    @Override
+    public void onBackPressed() {
+        if (dashboardShown) {
+            if (webView.canGoBack()) {
+                webView.goBack();
+            } else {
+                showBand();
+            }
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    // ==================== TABS & DASHBOARD ====================
+
+    private void showBand() {
+        dashboardShown = false;
+        bandView.setVisibility(View.VISIBLE);
+        webView.setVisibility(View.GONE);
+        reloadBtn.setVisibility(View.GONE);
+        tabBand.setEnabled(false);
+        tabDash.setEnabled(true);
+    }
+
+    /** Opens the dashboard; loads it the first time, when the server address changed, or on Reload. */
+    private void showDashboard(boolean forceReload) {
+        dashboardShown = true;
+        bandView.setVisibility(View.GONE);
+        webView.setVisibility(View.VISIBLE);
+        reloadBtn.setVisibility(View.VISIBLE);
+        tabBand.setEnabled(true);
+        tabDash.setEnabled(false);
+        String url = baseUrl() + "/";
+        if (forceReload || loadedDashUrl == null || !loadedDashUrl.equals(url)) {
+            loadedDashUrl = url;
+            log("Opening dashboard: " + url);
+            webView.loadUrl(url);
+        }
+    }
+
+    @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
+    private void setupWebView() {
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.WHITE);
+        WebSettings ws = webView.getSettings();
+        ws.setJavaScriptEnabled(true);                    // the dashboard is a JavaScript app
+        ws.setDomStorageEnabled(true);                    // remembered filters etc.
+        ws.setMediaPlaybackRequiresUserGesture(false);    // calming sounds start from the "Play" tap
+        ws.setLoadWithOverviewMode(true);
+        ws.setUseWideViewPort(true);
+        ws.setCacheMode(WebSettings.LOAD_NO_CACHE);       // always the latest index.html from the laptop
+        webView.addJavascriptInterface(new SpeechBridge(), "AndroidTTS");
+        webView.setWebChromeClient(new WebChromeClient());
+        // CSV downloads (readings, sessions, convergence log) open in the phone's browser, which saves them
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, length) -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (ActivityNotFoundException e) {
+                log("No app can download " + url);
+            }
+        });
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return openOutside(request.getUrl());
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                view.evaluateJavascript(SPEECH_SHIM, null);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    String why = error.getDescription() == null ? "" : error.getDescription().toString();
+                    log("Dashboard FAIL -> " + request.getUrl() + " : " + why);
+                    view.loadDataWithBaseURL(null, errorPage(request.getUrl().toString(), why), "text/html", "utf-8", null);
+                    loadedDashUrl = null;                 // try again next time the tab is opened
+                }
+            }
+        });
+    }
+
+    /** tel:, WhatsApp, maps and other websites open in their own apps; the dashboard stays in the app. */
+    private boolean openOutside(Uri uri) {
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme();
+        Uri base = Uri.parse(baseUrl());
+        boolean sameServer = (scheme.equals("http") || scheme.equals("https"))
+                && uri.getHost() != null && uri.getHost().equalsIgnoreCase(base.getHost()) && uri.getPort() == base.getPort();
+        if (sameServer) {
+            return false;
+        }
+        try {
+            Intent i = new Intent(scheme.equals("tel") ? Intent.ACTION_DIAL : Intent.ACTION_VIEW, uri);
+            startActivity(i);
+        } catch (ActivityNotFoundException e) {
+            log("No app can open " + uri);
+        }
+        return true;
+    }
+
+    private String errorPage(String url, String why) {
+        return "<html><body style='font-family:sans-serif;padding:24px;color:#4a1730;background:#fff3f8'>"
+                + "<h2>Can't open the dashboard</h2><p>" + TextUtils.htmlEncode(url) + "<br><small>" + TextUtils.htmlEncode(why) + "</small></p>"
+                + "<ol><li>Check <b>python server.py</b> is running on the laptop.</li>"
+                + "<li>Check the server address in the <b>Band</b> tab (Test server connection should say reachable).</li>"
+                + "<li>Then tap <b>Reload</b>.</li></ol></body></html>";
+    }
+
+    /** Lets the web page speak (spoken alerts, elder-care voice) through Android's text-to-speech. */
+    private class SpeechBridge {
+        @JavascriptInterface
+        public void speak(String text, double rate) {
+            if (tts != null && ttsReady && text != null && !text.isEmpty()) {
+                tts.setSpeechRate((float) Math.max(0.5, Math.min(1.5, rate)));
+                tts.speak(text, TextToSpeech.QUEUE_ADD, null, "aura" + System.nanoTime());
+            }
+        }
+
+        @JavascriptInterface
+        public void stop() {
+            if (tts != null) tts.stop();
+        }
     }
 
     // ==================== PERMISSIONS & SDK ====================
@@ -256,6 +508,11 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_SCAN);
             perms.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (Build.VERSION.SDK_INT >= 37) {
+            // Android 17+: apps need this to talk to the laptop on Wi-Fi/hotspot (192.168.x.x, 10.x.x.x).
+            // Without it you get ERR_LOCAL_NETWORK_PERMISSION_MISSING / "NOT reachable" even though Chrome works.
+            perms.add("android.permission.ACCESS_LOCAL_NETWORK");
         }
         ActivityCompat.requestPermissions(this, perms.toArray(new String[0]), 101);
     }
@@ -281,27 +538,47 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         pingServer();
     }
 
+    private void saveMac() {
+        String mac = macInput.getText().toString().trim().toUpperCase(Locale.US);
+        if (!mac.matches("([0-9A-F]{2}:){5}[0-9A-F]{2}")) {
+            log("Invalid MAC address. Use the form AA:BB:CC:DD:EE:FF");
+            return;
+        }
+        wristbandMac = mac;
+        macInput.setText(mac);
+        getSharedPreferences("auraloop", MODE_PRIVATE).edit().putString("band_mac", mac).apply();
+        log("Saved wristband MAC: " + mac);
+    }
+
     // ==================== NETWORK ====================
 
     private static String normaliseUrl(String url) {
         url = url == null ? "" : url.trim();
         if (url.isEmpty()) url = DEFAULT_URL;
-        if (!url.startsWith("http")) url = "http://" + url;
+        if (!url.startsWith("http")) {
+            // tunnels (trycloudflare etc.) need https; local addresses (192.168.x.x, 127.0.0.1) use http
+            url = (url.matches("^[0-9.]+(:[0-9]+)?(/.*)?$") || url.startsWith("localhost") ? "http://" : "https://") + url;
+        }
+        if (url.startsWith("http://") && url.contains(".trycloudflare.com")) {
+            url = "https://" + url.substring(7);       // http here gets redirected and POSTs turn into GETs (HTTP 405)
+        }
         if (!url.contains("/biometrics") && !url.contains("/api/")) {
             url = url.replaceAll("/+$", "") + "/biometrics";       // typed only the address -> add the path
         }
         return url;
     }
 
-    private String pingUrl() {
+    /** Server address without a path, e.g. http://192.168.137.1:8000 */
+    private String baseUrl() {
         String u = serverUrl;
         int i = u.indexOf("/biometrics");
-        return (i > 0 ? u.substring(0, i) : u.replaceAll("/+$", "")) + "/api/ping";
+        if (i < 0) i = u.indexOf("/api/");
+        return (i > 0 ? u.substring(0, i) : u).replaceAll("/+$", "");
     }
 
     /** GET /api/ping: checks phone -> laptop without storing anything. */
     private void pingServer() {
-        final String url = pingUrl();
+        final String url = baseUrl() + "/api/ping";
         new Thread(() -> {
             try (Response r = httpClient.newCall(new Request.Builder().url(url).get().build()).execute()) {
                 String body = r.body() != null ? r.body().string() : "";
@@ -313,10 +590,40 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
                     log("Ping HTTP " + r.code() + " from " + url);
                 }
             } catch (Exception e) {
-                setServer("Server: NOT reachable - is server.py running and adb reverse done?");
+                setServer("Server: NOT reachable - check server.py and the address");
                 log("Ping FAIL -> " + url + " : " + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         }, "auraloop-ping").start();
+    }
+
+    /** Sends one manual reading (labelled source "test"); the backend treats it like a band reading. */
+    private void sendTestBpm() {
+        final int bpm;
+        try {
+            bpm = Integer.parseInt(testBpmInput.getText().toString().trim());
+        } catch (NumberFormatException e) {
+            log("Type a number between 31 and 219 first.");
+            return;
+        }
+        if (bpm < MIN_HR || bpm > MAX_HR) {
+            log("Test BPM must be between 31 and 219.");
+            return;
+        }
+        final String url = baseUrl() + "/api/bpm";
+        new Thread(() -> {
+            try {
+                JSONObject json = new JSONObject();
+                json.put("bpm", bpm);
+                json.put("ts", System.currentTimeMillis());
+                json.put("source", "test");
+                Request req = new Request.Builder().url(url).post(RequestBody.create(json.toString(), JSON_TYPE)).build();
+                try (Response r = httpClient.newCall(req).execute()) {
+                    log(r.isSuccessful() ? "Test BPM " + bpm + " sent." : "Test BPM rejected: HTTP " + r.code());
+                }
+            } catch (Exception e) {
+                log("Test BPM FAIL -> " + url + " : " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
+        }, "auraloop-test").start();
     }
 
     /** Adds a reading to the send queue (main thread). */
@@ -405,13 +712,13 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
         runOnUiThread(() -> serverText.setText(s));
     }
 
+    /** Newest line first, so the latest result is always visible without scrolling. */
     private void log(String msg) {
         final String line = time() + "  " + msg;
         runOnUiThread(() -> {
-            logLines.addLast(line);
-            while (logLines.size() > 200) logLines.pollFirst();   // keep memory flat during long sessions
+            logLines.addFirst(line);
+            while (logLines.size() > 80) logLines.pollLast();
             logText.setText(TextUtils.join("\n", logLines));
-            logScroll.post(() -> logScroll.fullScroll(ScrollView.FOCUS_DOWN));
         });
     }
 
@@ -436,7 +743,7 @@ public class MainActivity extends AppCompatActivity implements MSCallbacks {
     @Override
     public void onDeviceScanned(BluetoothDevice device) {
         log("Found device: [" + device.getAddress() + "]");
-        if (WRISTBAND_MAC.equalsIgnoreCase(device.getAddress())) {     // only connect to OUR band
+        if (wristbandMac.equalsIgnoreCase(device.getAddress())) {     // only connect to OUR band
             ms.getBLEModule().stopScan();
             ms.getBLEModule().connect(device);
         }

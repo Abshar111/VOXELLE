@@ -79,6 +79,7 @@ EX_WORDS = {
     "activity": ["jumping"], "prayer_or_chant": ["pray", "chant", "bhajan"],
     "family_photos": ["photo", "album"], "herbal_tea": ["herbal"], "pet_time": ["pet", "dog", "cat"],
     "meditation": ["meditat"], "legs_up_rest": ["legs up", "feet up", "pillow"],
+    "alpha_10hz": ["alpha", "binaural", "10 hz"], "theta_6hz": ["theta", "6 hz"], "tone_432hz": ["432", "frequency", "frequencies"],
 }
 
 

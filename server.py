@@ -16,11 +16,14 @@ Endpoints
                       POST /biometrics {"hr": 78, "timestamp": ...}   (original Galaxy S24 format, unchanged)
   Conversation        POST /api/say {"text": "...", "engine": "general"|"elder"}
   Training            POST /api/training/start {"minutes": 20, "calib_min": 3}    POST /api/training/stop
-  Learning / data     POST /api/learn    GET /api/export?table=readings|messages|sessions|events    GET /api/trace
+  Sports mode         POST /api/sport/start {"activity": "Running", "goal": "tempo"}   /api/sport/stop   /api/sport/sample
+  Learning / data     POST /api/learn
+  Doctor (PIN)        GET /doctor  POST /api/doctor/login  GET /api/doctor/data  GET /api/doctor/export?table=readings|sessions
+  Patient settings    POST /api/prefs {theme, share_doctor}
   Original API        POST /profile  POST /checkin  POST /exercise/start  POST /exercise/complete  GET /state
 """
 import asyncio
-import os
+import os, secrets
 import queue
 import time
 from contextlib import asynccontextmanager
@@ -28,12 +31,27 @@ from typing import List, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import core as C
+import clinic as CL
 import personalize as P
+
+# ---------------------------------------------------------------- doctor access
+# The doctor dashboard (/doctor) needs a PIN. Set DOCTOR_PIN in .env to choose it; otherwise a new random
+# 6-digit PIN is made each time the server starts and printed in this terminal (only the laptop owner sees it).
+DOCTOR_PIN = (os.environ.get("DOCTOR_PIN") or "").strip() or f"{secrets.randbelow(10**6):06d}"
+DOCTOR_TOKENS = {}                       # token -> expiry time
+DOCTOR_TTL = 12 * 3600
+_FAILS = {"n": 0, "until": 0.0}
+
+
+def doctor_ok(request: Request):
+    tok = request.headers.get("x-doctor-token") or request.query_params.get("token") or ""
+    exp = DOCTOR_TOKENS.get(tok)
+    return bool(exp and exp > time.time())
 
 
 @asynccontextmanager
@@ -42,12 +60,15 @@ async def lifespan(app):
     ch = C.N.channels()
     print(f"\n AuraLoop running.\n  Laptop : http://localhost:{C.PORT}\n  Phone  : http://{C.IP}:{C.PORT}   (same Wi-Fi)\n"
           f"  Send BPM: POST http://{C.IP}:{C.PORT}/api/bpm  {{\"bpm\": 78}}   or  /biometrics {{\"hr\": 78}}\n"
-          f"  Storage : {C.DB_PATH}   log: {os.path.join(C.HERE, 'logs', 'auraloop.log')}\n"
+          f"  Storage : {C.DB_PATH}   log: {os.path.join(C.DATA, 'logs', 'auraloop.log')}\n"
           f"  LLM understanding : {(C.LLM.provider() or '').upper() + ' ON' if C.HAS_LLM() else 'OFF, keyword rules only (set GROQ_API_KEY, GEMINI_API_KEY or OPENAI_API_KEY)'}\n"
           f"  Alerts : popup at baseline +/- {C.SPIKE_DELTA:g} bpm ({C.CONSEC} readings), flash <= {C.FLASH_LOW:g} or >= {C.FLASH_HIGH:g} bpm"
           f"{'  [DEMO_MODE]' if C.DEMO_MODE else ''}\n"
           f"  Elder model : {C.MODEL.source}, n={C.MODEL.n}\n"
-          f"  Alert channels: {', '.join(ch) if ch else 'none configured (screen + tap-to-call only)'}\n", flush=True)
+          f"  Alert channels: {', '.join(ch) if ch else 'none configured (screen + tap-to-call only)'}\n"
+          f"  Patient app   : http://localhost:{C.PORT}/\n"
+          f"  Doctor view   : http://localhost:{C.PORT}/doctor   PIN {DOCTOR_PIN}"
+          f"{'' if os.environ.get('DOCTOR_PIN') else '  (new each start; set DOCTOR_PIN in .env to fix it)'}\n", flush=True)
     yield
 
 
@@ -79,6 +100,47 @@ def index():
     return FileResponse(os.path.join(C.HERE, "index.html"), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/doctor")
+def doctor_page():
+    return FileResponse(os.path.join(C.HERE, "doctor.html"), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/doctor/login")
+async def doctor_login(request: Request):
+    d = await body(request)
+    now = time.time()
+    if now < _FAILS["until"]:
+        return fail(f"Too many wrong PINs. Try again in {int(_FAILS['until'] - now)} s.", 429)
+    if not secrets.compare_digest(str(d.get("pin", "")).strip(), DOCTOR_PIN):
+        _FAILS["n"] += 1
+        if _FAILS["n"] >= 5:
+            _FAILS.update(n=0, until=now + 60)
+        return fail("Wrong PIN", 401)
+    _FAILS["n"] = 0
+    tok = secrets.token_urlsafe(24)
+    DOCTOR_TOKENS[tok] = now + DOCTOR_TTL
+    C.trace("doctor", "privacy", "Doctor dashboard opened", {"session": "12 h"})
+    return {"ok": True, "token": tok}
+
+
+@app.get("/api/doctor/data")
+def doctor_data(request: Request):
+    if not doctor_ok(request):
+        return fail("Doctor PIN needed", 401)
+    return JSONResponse(C._clean(CL.doctor_view()), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/doctor/export")
+def doctor_export(request: Request, table: str = "readings"):
+    """Heart-rate readings or option sessions as CSV. Conversations are never exported."""
+    if not doctor_ok(request):
+        return fail("Doctor PIN needed", 401)
+    if table not in ("readings", "sessions"):
+        return fail("Only readings or sessions can be exported (conversations stay private).", 403)
+    return PlainTextResponse(C.STORE.csv(table), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="auraloop_{table}.csv"'})
+
+
 @app.get("/events")
 async def events(request: Request):
     q = queue.Queue()
@@ -108,7 +170,15 @@ async def events(request: Request):
                 C.CLIENTS.remove(q)
 
     return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/snapshot")
+def snapshot_now():
+    """Same data as one /events frame; the page polls this when live events don't get through (tunnels/proxies)."""
+    with C.L:
+        txt = C.json.dumps(C.snapshot(), default=float)
+    return Response(content=txt, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 # ------------------------------------------------------------------------------------------- heart rate
@@ -148,7 +218,10 @@ def eng(d):
 async def profile(request: Request):
     d = await body(request)
     with C.L:
-        C.ENG["general"].reset(); C.ENG["general"].setup(d); C.set_mode("general"); C.ENG["general"].save()
+        g = C.ENG["general"]
+        g.reset(); g.setup(d, llm=False); C.set_mode("general"); g.save()   # instant: rule-based plan first
+        g.upgrade_plan_async(g.profile)                                     # LLM personal options follow in the background
+    C.push()
     return ok()
 
 
@@ -156,7 +229,23 @@ async def profile(request: Request):
 async def elder_profile(request: Request):
     d = await body(request)
     with C.L:
-        C.ENG["elder"].reset(); C.ENG["elder"].setup(d); C.set_mode("elder"); C.ENG["elder"].save()
+        e = C.ENG["elder"]
+        e.reset(); e.setup(d, llm=False); C.set_mode("elder"); e.save()
+        e.upgrade_plan_async(e.profile)
+    C.push()
+    return ok()
+
+
+@app.post("/api/prefs")
+async def prefs(request: Request):
+    """Patient preferences: colour theme and whether the doctor dashboard may see the heart data."""
+    d = await body(request)
+    with C.L:
+        for e in C.ENG.values():
+            if e.ready and (d.get("engine") in (None, e.kind)):
+                e.set_privacy(share=d.get("share_doctor"),
+                              theme=d.get("theme") if d.get("theme") in C.THEMES else None)
+    C.push()
     return ok()
 
 
@@ -167,6 +256,24 @@ async def mode(request: Request):
         with C.L:
             C.set_mode(d["mode"])
     return ok()
+
+
+async def companion(e):
+    """If the engine queued a conversational reply, ask the compassionate LLM companion OUTSIDE the lock."""
+    with C.L:
+        job, e.chat_pending = e.chat_pending, None
+        if not job:
+            return
+        hist, ctx = list(e.msgs[-12:]), e.companion_context()
+    try:
+        reply = await asyncio.to_thread(C.LLM.companion, job["text"], hist, ctx)
+    except Exception as ex:
+        C.LOG.info(f"companion LLM failed, using built-in reply: {ex}")
+        reply = job["fallback"]
+    with C.L:
+        e.say(job.get("prefix", "") + reply)
+        e.save()
+    C.push()
 
 
 async def understand(e, text):
@@ -190,6 +297,8 @@ async def say(request: Request):
         res = await understand(e, text)
         with C.L:
             e.user_text(text, res); e.save()
+        C.push()
+        await companion(e)
         return ok()
     except Exception as ex:
         return fail(ex)
@@ -260,6 +369,7 @@ async def sim(request: Request):
                 C.ENG["elder"].event("fall")
         elif m:
             C.STREAM["sim"] = m
+            C.STREAM["sim_t"] = time.time()
     return ok()
 
 
@@ -307,6 +417,53 @@ async def training_stop(request: Request):
     return ok()
 
 
+@app.post("/api/sport/start")
+async def sport_start(request: Request):
+    d = await body(request)
+    with C.L:
+        e = eng(d)
+        if not e.ready:
+            return fail("set up a profile first")
+        if e.workout is None:
+            e.start_workout(d.get("activity", "Running"), d.get("goal", "free"))
+    return ok()
+
+
+@app.post("/api/sport/stop")
+async def sport_stop(request: Request):
+    """First call: stop exercising and measure recovery. 'finish': end now and save."""
+    d = await body(request)
+    with C.L:
+        e = eng(d)
+        if e.workout is not None:
+            if d.get("finish") or e.workout.stop_t:
+                e.finish_workout(cancelled=bool(d.get("cancel")))
+            else:
+                e.stop_workout()
+    return ok()
+
+
+@app.post("/api/sport/sample")
+async def sport_sample(request: Request):
+    d = await body(request)
+    with C.L:
+        e = eng(d)
+        if e.ready:
+            e.add_sample_history()
+    return ok()
+
+
+@app.post("/api/support/ok")
+async def support_ok(request: Request):
+    """'I'm safe for now' on the support card: hides the card; helplines stay in the chat."""
+    d = await body(request)
+    with C.L:
+        e = eng(d)
+        if e.crisis:
+            e.crisis["acknowledged"] = True
+    return ok()
+
+
 @app.post("/api/learn")
 async def learn(request: Request):
     d = await body(request)
@@ -321,7 +478,9 @@ async def learn(request: Request):
 
 
 @app.get("/api/export")
-def export(table: str = "readings"):
+def export(request: Request, table: str = "readings"):
+    if not doctor_ok(request) or table == "messages":
+        return fail("Use the doctor dashboard to export readings or sessions; conversations are never exported.", 403)
     try:
         return PlainTextResponse(C.STORE.csv(table), media_type="text/csv",
                                  headers={"Content-Disposition": f'attachment; filename="auraloop_{table}.csv"'})
@@ -330,8 +489,10 @@ def export(table: str = "readings"):
 
 
 @app.get("/api/convergence")
-def convergence(engine: str = ""):
+def convergence(request: Request, engine: str = ""):
     """Live performance & convergence log: belief after every check-in and session, with entropy and reward."""
+    if not doctor_ok(request):
+        return fail("Doctor PIN needed", 401)
     with C.L:
         e = C.ENG.get(engine or C.ACTIVE[0])
         rows = C.convergence_rows(e)
@@ -343,15 +504,19 @@ def convergence(engine: str = ""):
 
 
 @app.get("/api/trace")
-def get_trace(n: int = 200):
-    return list(C.TRACE)[-n:]
+def get_trace(request: Request, n: int = 200):
+    if not doctor_ok(request):
+        return fail("Not available", 403)
+    return [x for x in list(C.TRACE)[-n:] if x.get("kind") not in ("input", "llm", "chat", "safety")]
 
 
 @app.get("/api/report")
-def report(engine: str = "elder"):
+def report(request: Request, engine: str = "elder"):
+    if not doctor_ok(request):
+        return fail("Doctor PIN needed", 401)
     with C.L:
         e = C.ENG.get(engine)
-        return C._clean({"profile": e.profile, "baseline": e.mu, "memory": e.memory.summary(),
+        return C._clean({"baseline": e.mu,
                          "report": P.effectiveness_report(e.agent) if e.agent else None,
                          "alerts": getattr(e, "alerts", []), "stored_rows": C.STORE.counts()})
 

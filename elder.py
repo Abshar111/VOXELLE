@@ -238,7 +238,7 @@ def get_model(retrain=False):
 
 # --------------------------------------------------------------------------- gentle solution menu
 ELDER_KEEP = ["breathing", "water", "sleep", "grounding", "pmr", "music", "social_call", "journaling",
-              "stretching", "rest_eyes_closed", "cool_down_rest", "electrolyte"]
+              "stretching", "rest_eyes_closed", "cool_down_rest", "electrolyte", "alpha_10hz", "theta_6hz", "tone_432hz"]
 ELDER_LABELS = {
     "breathing": "Seated slow breathing, in for 4 and out for 6. I'll count with you",
     "water": "Sip a glass of water slowly while sitting down",
@@ -252,6 +252,9 @@ ELDER_LABELS = {
     "rest_eyes_closed": "Recline in a comfortable chair, eyes closed, for 10 minutes",
     "cool_down_rest": "Move to a cool, shaded room and sit for 5 minutes",
     "electrolyte": "Sip an ORS or electrolyte drink slowly, seated (if your doctor allows)",
+    "alpha_10hz": "Sit back with headphones and listen to a calm 10 Hz alpha sound",
+    "theta_6hz": "Sit back with headphones and listen to a slow 6 Hz theta sound",
+    "tone_432hz": "Sit back and listen to a soft 432 Hz tone, breathing with it",
 }
 ELDER_EXTRA = [
     ("prayer_or_chant", "Sit comfortably and quietly say a prayer, chant or bhajan you love", "breathing", 300,
