@@ -72,15 +72,20 @@ canvas{width:100%;height:120px;display:block}
 .setrow{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}.setrow:last-child{border:0}.setrow small{display:block;color:var(--mut);font-size:13px}
 .tog{width:52px;height:30px;border-radius:999px;background:var(--line);position:relative;padding:0;flex:none}.tog::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:.2s}.tog.on{background:var(--deep)}.tog.on::after{left:25px}
 .alertst{display:flex;gap:8px;align-items:flex-start;margin-top:10px;padding:9px 12px;border-radius:14px;background:var(--blush);font-size:13.5px;line-height:1.4}.alertst::before{content:"";flex:none;width:9px;height:9px;margin-top:5px;border-radius:50%;background:#43a047}.alertst.off::before{background:#fb8c00}
+.tip{position:fixed;z-index:58;pointer-events:none;background:var(--wine);color:#fff;padding:7px 11px;border-radius:12px;font-size:13.5px;font-weight:600;box-shadow:0 6px 18px #0003;white-space:nowrap;transform:translate(-50%,-115%)}[data-theme=night] .tip{color:#13131b}
+canvas.hv{cursor:crosshair;touch-action:pan-y}
+.pres{position:fixed;left:50%;top:10px;transform:translateX(-50%);z-index:55;display:flex;align-items:center;gap:12px;background:var(--wine);color:#fff;padding:10px 12px 10px 16px;border-radius:999px;box-shadow:0 10px 30px #0004;max-width:94vw;font-size:15px}
+.pres .pk{font-size:11px;font-weight:800;letter-spacing:.08em;background:#ffffff26;padding:4px 8px;border-radius:999px}.pres button{padding:6px 12px;color:#fff;border-color:#ffffff80}
+[data-theme=night] .pres{color:#13131b}
 @media(prefers-reduced-motion:reduce){.heart,#flash.on,.breath,.typing i{animation:none}#flash.on{opacity:.4}}
 </style></head><body>
-<div id="flash"></div><div id="banner">Very high heart rate. Sit down, breathe slowly, and seek help if you feel unwell.</div>
+<div id="flash"></div><div id="pres" class="pres hide" role="status" aria-live="polite"><span class="pk">PRESENTER DEMO</span><span id="presN"></span><b id="presC"></b><button class="ghost" onclick="post('/api/presenter',{action:'stop'})">Stop</button></div><div id="banner">Very high heart rate. Sit down, breathe slowly, and seek help if you feel unwell.</div>
 <div id="pop" class="modal hide" role="dialog" aria-modal="true" aria-live="assertive"><div class="box" id="popBox"></div></div>
 <div id="wel" class="modal hide" role="dialog" aria-modal="true"><div class="box"><div class="kick">AuraLoop</div><h2 style="color:var(--wine);margin:6px 0">Welcome back</h2>
  <p class="sub">Who is using AuraLoop now?</p><div id="welList"></div><button class="ghost" style="width:100%;margin-top:8px" onclick="welNew()">Someone new</button></div></div>
 <div id="thm" class="modal hide" role="dialog" aria-modal="true" aria-labelledby="thmT"><div class="box"><h2 id="thmT" style="color:var(--wine)">Choose a look</h2><p class="sub">You can change this any time.</p><div class="sw" id="thmSw"></div><button style="width:100%;margin-top:14px" onclick="$('thm').classList.add('hide')">Done</button></div></div>
 <div id="set" class="modal hide" role="dialog" aria-modal="true" aria-labelledby="setT"><div class="box"><h2 id="setT" style="color:var(--wine);margin-bottom:6px">Settings</h2><div id="setBody"></div><button style="width:100%;margin-top:14px" onclick="$('set').classList.add('hide')">Close</button></div></div>
-<div id="toasts" aria-live="polite"></div>
+<div id="toasts" aria-live="polite"></div><div id="tip" class="tip hide" role="status"></div>
 <div id="supM" class="modal hide" role="dialog" aria-modal="true" aria-labelledby="supT"><div class="box">
  <h2 id="supT">You don't have to go through this alone</h2>
  <p style="line-height:1.5">It sounds like you're in a lot of pain right now. Talking to someone can help, and it's free and confidential.</p>
@@ -139,7 +144,7 @@ canvas{width:100%;height:120px;display:block}
 <div class="wrap hide" id="app">
 <div class="top"><div><h2 id="hi" style="color:var(--wine)"></h2><div class="row" style="margin-top:6px"><span class="chip"><i class="dot" id="dot"></i><span id="src"></span></span></div></div>
  <div class="row" style="margin:0"><button class="soft" onclick="openTheme()" aria-label="Change colour theme">Theme</button><button class="soft" onclick="openSettings()">Settings</button></div></div>
-<div class="tbar" id="demoRow"><span class="sub"><b>No watch connected yet.</b> Try a demo:</span><span id="demo" class="chips" style="margin:0"></span></div>
+<div class="tbar" id="demoRow"><span class="sub"><b>No watch connected yet.</b> Try a demo:</span><span id="demo" class="chips" style="margin:0"></span><button onclick="presStart()">Presenter demo</button></div>
 <div id="tbar"></div>
 <nav class="tabs" id="tabs"></nav>
 
@@ -149,7 +154,7 @@ canvas{width:100%;height:120px;display:block}
  <div class="card"><div class="hero"><span class="heart" id="heart" aria-hidden="true">&#10084;</span><div><div class="big" id="bpm">--</div><div class="sub">beats per minute</div></div></div>
   <div class="status" id="stat">Waiting for your heart rate…</div><div class="sub" id="statSub"></div>
   <div class="alertst" id="gAl"></div>
-  <canvas id="spark" style="margin-top:12px" aria-label="Your heart rate over the last 15 minutes"></canvas><div class="sub" style="font-size:12.5px">Last 15 minutes. The shaded band is your usual range.</div></div>
+  <canvas id="spark" style="margin-top:12px" aria-label="Your heart rate over the last 15 minutes"></canvas><div class="sub" style="font-size:12.5px" id="sparkL">Last 15 minutes. The shaded band is your usual range.</div></div>
  <div class="card"><h3>How you're doing</h3><div class="grid" style="margin-top:10px" id="tiles"></div></div>
 </div>
 <div class="grid g2" style="margin-top:14px">
@@ -177,7 +182,7 @@ canvas{width:100%;height:120px;display:block}
 <div class="grid g2">
  <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px"><span class="pill ok" id="eStat">Normal</span><span class="sub" style="font-size:16px" id="eUsual"></span></div>
   <div style="display:flex;align-items:baseline;gap:12px;margin:8px 0"><div class="bigpulse" id="eBpm">--</div><div style="font-size:22px;color:var(--mut)">beats per minute</div></div>
-  <canvas id="eSpark" style="height:110px"></canvas><div class="sub">Last 15 minutes. The shaded band is your normal zone.</div>
+  <canvas id="eSpark" style="height:110px"></canvas><div class="sub" id="eSparkL">Last 15 minutes. The shaded band is your normal zone.</div>
   <div class="alertst" id="eAl"></div>
   <button class="sos" style="margin-top:12px" onclick="ev('sos')">Get help</button>
   <div class="callrow"><a class="btn soft" id="eCallCg">Call caregiver</a><a class="btn red" id="eCallAmb">Call ambulance</a></div>
@@ -254,12 +259,17 @@ function speak(text,urgent){if(!voiceOn||!("speechSynthesis" in window))return;i
 function voiceTest(){voiceOn=true;store.set("aura_voice","1");chime();speak("Voice is on. I will speak to you if your pulse changes, or if you need help.")}
 voiceOn=store.get("aura_voice")==="1";
 
+/* ---------- presenter demo ---------- */
+function presStart(){post("/api/presenter",{action:"start"}).then(r=>r.json()).then(o=>{if(o.error)alert(o.error)});tab=S&&S.active==="elder"?"elder":"home"}
+function renderPres(s){const P=s.presenter||{};$("pres").classList.toggle("hide",!P.active);if(P.active){$("presN").textContent=P.n?`${P.n}/${P.of}`:"";$("presC").textContent=P.caption||""}}
+
 /* ---------- settings ---------- */
 function openSettings(){const E=S?S[S.active]:null;if(!E)return;
  $("setBody").innerHTML=`<div class="setrow"><div><b>Share my heart data with my doctor</b><small>Heart-rate trends, alerts and what has helped you. Your conversations are never shared.</small></div><button class="tog ${E.share?"on":""}" id="tShare" aria-pressed="${E.share}" aria-label="Share with doctor"></button></div>
  <div class="setrow"><div><b>Speak important messages</b><small>Reads alerts aloud.</small></div><button class="tog ${voiceOn?"on":""}" id="tVoice" aria-pressed="${voiceOn}" aria-label="Voice"></button></div>
  <div class="setrow"><div><b>Look</b><small>Colours and contrast.</small></div><button class="soft" onclick="$('set').classList.add('hide');openTheme()">Change</button></div>
  <div class="setrow"><div><b>Mode</b><small>Everyday or elder care (large text, caregiver alerts).</small></div><div class="row" style="margin:0">${S.general.ready?`<button class="${S.active==="general"?"":"soft"}" onclick="mode('general')">Everyday</button>`:""}${S.elder.ready?`<button class="${S.active==="elder"?"":"soft"}" onclick="mode('elder')">Elder care</button>`:""}</div></div>
+ <div class="setrow"><div><b>Presenter demo</b><small>A 90-second scripted run: spike → check-in → answer → calming option → recovery. Watch readings pause meanwhile.</small></div><button onclick="$('set').classList.add('hide');presStart()">Start</button></div>
  <div class="setrow"><div><b>New user</b><small>Set up AuraLoop for someone else on this device.</small></div><button class="ghost" onclick="$('set').classList.add('hide');welNew()">Start</button></div>`;
  $("tShare").onclick=()=>{const on=!E.share;post("/api/prefs",{share_doctor:on,engine:S.active});E.share=on;openSettings()};
  $("tVoice").onclick=()=>{voiceOn=!voiceOn;store.set("aura_voice",voiceOn?"1":"0");if(voiceOn)speak("Voice is on.");openSettings()};
@@ -283,10 +293,20 @@ function feel(bpm,E){if(!bpm)return["Waiting for your heart rate…",""];const b
  return["Calm and steady","Right in your usual range."]}
 function spark(id,s,E){const c=$(id),r=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;if(!w)return;c.width=w*r;c.height=h*r;const g=c.getContext("2d");g.scale(r,r);g.clearRect(0,0,w,h);
  const pts=(s.hist||[]).filter(x=>x.t>=-900&&x.bpm).map(x=>[x.t,x.bpm]);const b=band(E);
+ const win=pts.length?Math.min(900,Math.max(60,-pts[0][0]+5)):900,lab=$(id+"L");if(lab)lab.textContent=(win>=890?"Last 15 minutes":`Last ${win<170?Math.round(win)+" seconds":Math.round(win/60)+" minutes"}`)+". The shaded band is your usual range. Hover or tap the line to see values.";
  if(pts.length<2){g.fillStyle=css("--mut");g.font="13px sans-serif";g.fillText("Your heart rate will appear here",8,h/2);return}
- const lo=Math.min(b.lo-6,...pts.map(p=>p[1]))-2,hi=Math.max(b.hi+6,...pts.map(p=>p[1]))+2,Y=v=>h-6-(v-lo)/(hi-lo)*(h-12),X=t=>w*(1+t/900);
+ const lo=Math.min(b.lo-6,...pts.map(p=>p[1]))-2,hi=Math.max(b.hi+6,...pts.map(p=>p[1]))+2,Y=v=>h-6-(v-lo)/(hi-lo)*(h-12),X=t=>w*(1+t/win);
  g.fillStyle=css("--pet");g.fillRect(0,Y(b.hi),w,Y(b.lo)-Y(b.hi));g.strokeStyle=css("--deep");g.lineWidth=2.6;g.lineJoin="round";g.beginPath();pts.forEach(([t,v],i)=>i?g.lineTo(X(t),Y(v)):g.moveTo(X(t),Y(v)));g.stroke();
- const [lt,lv]=pts[pts.length-1];g.fillStyle=css("--deep");g.beginPath();g.arc(X(lt)-3,Y(lv),4,0,7);g.fill()}
+ const [lt,lv]=pts[pts.length-1];g.fillStyle=css("--deep");g.beginPath();g.arc(X(lt)-3,Y(lv),4,0,7);g.fill();
+ c._hv=pts.map(([t,v])=>({x:X(t),y:Y(v),txt:`${Math.round(v)} bpm · ${ago(t)}`}));c._g={X,Y};hover(c)}
+function ago(t){t=-t;return t<20?"now":t<90?Math.round(t)+" s ago":Math.round(t/60)+" min ago"}
+/* hover / touch: show the nearest reading's value */
+function hover(c){if(c._hb)return;c._hb=1;c.classList.add("hv");const tip=$("tip");
+ const show=e=>{const r=c.getBoundingClientRect(),x=(e.touches?e.touches[0].clientX:e.clientX)-r.left;let best=null,bd=1e9;(c._hv||[]).forEach(p=>{const d=Math.abs(p.x-x);if(d<bd){bd=d;best=p}});
+  if(!best||bd>40){tip.classList.add("hide");return}tip.textContent=best.txt;const hw=tip.offsetWidth/2+8;tip.style.left=Math.min(innerWidth-hw,Math.max(hw,r.left+best.x))+"px";tip.style.top=(r.top+best.y)+"px";tip.classList.remove("hide");
+  const g=c.getContext("2d");if(c._mark)spark(c.id,S,S[S.active]);c._mark=1;g.save();g.strokeStyle=css("--mut");g.setLineDash([3,3]);g.beginPath();g.moveTo(best.x,0);g.lineTo(best.x,c.clientHeight);g.stroke();g.restore()};
+ const hide=()=>{tip.classList.add("hide");if(c._mark){c._mark=0;spark(c.id,S,S[S.active])}};
+ c.addEventListener("mousemove",show);c.addEventListener("mouseleave",hide);c.addEventListener("touchstart",show,{passive:true});c.addEventListener("touchmove",show,{passive:true});c.addEventListener("touchend",()=>setTimeout(hide,1500))}
 function helpsInto(id,E){const rows=(E.prio||[]).filter(r=>r.n>0&&!r.control&&!r.blocked).slice(0,4);
  $(id).innerHTML=rows.length?rows.map(r=>{const tries=Math.round(r.n),wins=Math.round(r.p*(r.n+2)-1);return`<div class="help"><div><b>${esc(nice(r))}</b><small>helped ${Math.max(0,Math.min(wins,tries))} of ${tries} time${tries>1?"s":""}</small></div><span class="pill ${r.p>=.6?"ok":r.p>=.4?"watch":"alert"}">${r.p>=.6?"Works well":r.p>=.4?"Sometimes":"Not much"}</span></div>`}).join("")
   :`<p class="sub">Nothing tried yet. When your heart rate jumps, I'll suggest a few gentle things and learn which ones help <b>you</b> most.</p>`+((E.preferred||[]).length?`<p class="sub" style="margin-top:8px">From what you told me, I'll try these first: ${(E.preferred||[]).slice(0,3).map(x=>esc(x.replace(/_/g," "))).join(", ")}.</p>`:"")}
@@ -313,7 +333,7 @@ function render(s){if(!s)return;S=s;
  ["home","workout","elder"].forEach(k=>$("t-"+k).classList.toggle("hide",tab!==k));
  const gc=E.ready&&E.critical&&!s.elder.emergency;$("flash").classList.toggle("on",gc);$("banner").style.display=gc?"block":"none";
  if(gc)$("banner").textContent=E.crit_kind==="low"?`Very low heart rate: ${f((s.m||{}).bpm,0)} bpm. Sit or lie down.`:`Very high heart rate: ${f((s.m||{}).bpm,0)} bpm. Sit down and breathe slowly.`;
- renderEmerg(s.elder);renderPopup(s,E);renderToasts(s);renderSupport(E);soundGuard(E);renderTraining(E);
+ renderPres(s);renderEmerg(s.elder);renderPopup(s,E);renderToasts(s);renderSupport(E);soundGuard(E);renderTraining(E);
  if(tab==="home")renderHome(s);if(tab==="elder")renderElder(s);if(tab==="workout")renderWorkout(s,E)}
 
 function chatInto(id,msgs,eng){const ch=$(id),atEnd=ch.scrollHeight-ch.scrollTop-ch.clientHeight<60;const key=msgs.length+"|"+(msgs.length?msgs[msgs.length-1].text:"")+"|"+!!waitReply[eng];if(ch.dataset.k===key)return;ch.dataset.k=key;
@@ -363,21 +383,39 @@ let spAct="Running",spGoal="free",spKey="";
 function mmss(x){x=Math.max(0,Math.round(x||0));return Math.floor(x/60)+":"+String(x%60).padStart(2,"0")}
 const ZMEAN=["Below your exercise zones: resting or very light.","Very easy: warm-up and recovery pace.","Easy: you can chat comfortably. Builds endurance.","Moderate: breathing harder, short sentences only.","Hard: you can only say a few words.","Maximum: very hard, keep it short."];
 function zoneOf(b,V){if(!b)return 0;const r=(b-V.rest)/Math.max(V.hrmax-V.rest,1);let z=0;[.5,.6,.7,.8,.9].forEach((p,i)=>{if(r>=p)z=i+1});return z}
+let spCustom="",spPrev=null,spW="";
+const CHIPS_ACT=["Badminton","Yoga","Dancing","Swimming","Skipping","Cricket","Stairs","Football"];
+function custCard(c,tr){if(!c)return"";return`<div class="help" style="display:block"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><b>${esc(c.name)}</b><span class="pill ${c.source==="ai"?"ok":"watch"}">${c.source==="ai"?"Set up by AI":"Built-in estimate"}</span></div>
+ <small>${esc(c.category.replace("_"," "))} · ${c.pattern==="intermittent"?"bursts and rests":"steady effort"} · about ${c.met} MET · usually zones ${c.target_zones[0]}–${c.target_zones[1]}${tr?` (${tr[0]}–${tr[1]} bpm for you)`:""}</small>
+ ${(c.tips||[]).map(t=>`<div style="margin-top:6px;font-size:14px">• ${esc(t)}</div>`).join("")}${c.caution?`<div style="margin-top:6px;font-size:14px;color:#c62828">⚠ ${esc(c.caution)}</div>`:""}</div>`}
+function spPreview(){const t=$("spC").value.trim();if(!t)return $("spC").focus();spCustom=t;$("spPv").innerHTML="<p class='sub'>Working out the right zones for this…</p>";
+ post("/api/sport/preview",{custom:t}).then(r=>r.json()).then(c=>{spPrev=c;const V=S[S.active].sports,zs=V.zones;$("spPv").innerHTML=custCard(c,[zs[c.target_zones[0]-1].lo,zs[c.target_zones[1]-1].hi])}).catch(()=>$("spPv").innerHTML="")}
+function spStart(){spAct=$("spA").value;spGoal=$("spG").value;spW=$("spW").value;const d={activity:spAct,goal:spGoal,engine:S.active,weight:spW||null};
+ if(spAct==="Other"){const t=$("spC").value.trim();if(!t)return $("spC").focus();d.custom=t;spCustom=t}
+ $("spGo").disabled=true;$("spGo").textContent=spAct==="Other"?"Setting up…":"Starting…";post("/api/sport/start",d).finally(()=>{spKey=""})}
+function spForm(V){const other=spAct==="Other";return`<label for="spA">What are you doing?</label><select id="spA" onchange="spAct=this.value;spKey='';render(S)">${V.activities.map(a=>`<option${a===spAct?" selected":""}>${esc(a)}</option>`).join("")}</select>
+ ${other?`<label for="spC">Type any activity</label><input id="spC" value="${esc(spCustom)}" placeholder="e.g. badminton, garba, skipping, gardening">
+  <div class="chips">${[...(V.recent_custom||[]),...CHIPS_ACT].filter((x,i,a)=>a.indexOf(x)===i).slice(0,8).map(x=>`<button class="soft" onclick="$('spC').value='${esc(x)}';spPreview()">${esc(x)}</button>`).join("")}</div>
+  <div class="row"><button class="soft" onclick="spPreview()">Check this activity</button></div><div id="spPv">${spPrev?custCard(spPrev):""}</div>`:""}
+ <label for="spG">Goal</label><select id="spG">${Object.entries(V.goals).map(([k,l])=>`<option value="${k}"${k===spGoal?" selected":""}>${esc(k==="free"&&other?"Auto (typical for this activity)":l)}</option>`).join("")}</select>
+ <label for="spW">Your weight in kg (optional, for calories)</label><input id="spW" type="number" min="25" max="250" inputmode="decimal" value="${esc(spW||V.weight||"")}" placeholder="e.g. 60">
+ <div class="row"><button id="spGo" onclick="spStart()">Start workout</button></div>
+ <p class="note">Stress check-ins pause while you exercise. When you stop, I'll watch how fast your heart settles for 2 minutes.</p>`}
 function renderWorkout(s,E){const V=E.sports;if(!V){$("wCtl").innerHTML="<p class='sub'>Set up a profile first.</p>";return}
- const Lv=V.live,zs=V.zones,key=Lv?Lv.phase:"idle";
- if(key!==spKey){spKey=key;$("wCtl").innerHTML=!Lv?`<label for="spA">What are you doing?</label><select id="spA">${V.activities.map(a=>`<option${a===spAct?" selected":""}>${esc(a)}</option>`).join("")}</select>
-  <label for="spG">Goal</label><select id="spG">${Object.entries(V.goals).map(([k,l])=>`<option value="${k}"${k===spGoal?" selected":""}>${esc(l)}</option>`).join("")}</select>
-  <div class="row"><button onclick="spAct=$('spA').value;spGoal=$('spG').value;post('/api/sport/start',{activity:spAct,goal:spGoal,engine:S.active})">Start workout</button></div>
-  <p class="note">Stress check-ins pause while you exercise. When you stop, I'll watch how fast your heart settles for 2 minutes.</p>`
-  :Lv.phase==="active"?`<p><b>${esc(Lv.activity)}</b> · ${esc(V.goals[Lv.goal]||"")}</p><div class="row"><button onclick="post('/api/sport/stop',{engine:S.active})">Stop and check recovery</button><button class="ghost" onclick="post('/api/sport/stop',{finish:true,cancel:true,engine:S.active})">Cancel</button></div>`
+ const Lv=V.live,zs=V.zones,key=Lv?Lv.phase+(Lv.custom?Lv.custom.name:""):"idle"+spAct;
+ if(key!==spKey){spKey=key;$("wCtl").innerHTML=!Lv?spForm(V)
+  :Lv.phase==="active"?`<p><b>${esc(Lv.activity)}</b> · ${esc(Lv.custom&&Lv.goal==="free"?"Auto":V.goals[Lv.goal]||"")}</p>${custCard(Lv.custom,Lv.target)}<div class="row"><button onclick="post('/api/sport/stop',{engine:S.active})">Stop and check recovery</button><button class="ghost" onclick="post('/api/sport/stop',{finish:true,cancel:true,engine:S.active})">Cancel</button></div>`
   :`<p><b>Recovery check:</b> stand or sit still for 2 minutes while I measure how quickly your heart settles.</p><div class="row"><button class="ghost" onclick="post('/api/sport/stop',{finish:true,engine:S.active})">Finish now</button></div>`}
  const m=s.m||{},bpm=Lv?Lv.bpm:m.bpm,z=Lv?Lv.zone:zoneOf(bpm,V),col=z?zs[z-1].color:"#9e9e9e";
  $("wBpm").textContent=bpm?Math.round(bpm):"--";$("wBpm").style.color=z?col:"var(--deep)";$("wZone").textContent=z?`Zone ${z} · ${zs[z-1].name}`:"Resting";$("wZone").style.background=col;
- $("wBar").innerHTML=zs.map((q,i)=>`<i class="${z===i+1?"on":""}" style="background:${q.color}" title="Zone ${i+1}: ${q.lo}–${q.hi} bpm"></i>`).join("");
- $("wMeaning").textContent=ZMEAN[z]||"";$("wTime").textContent=Lv?`${Lv.phase==="active"?"Workout time":"Recovery"} ${mmss(Lv.phase==="active"?Lv.elapsed:120-Lv.recovery_left)}`:`Your zones: easy ${zs[1].lo}–${zs[1].hi} bpm, hard ${zs[3].lo}+ bpm.`;
+ const tz=Lv&&Lv.target?[Lv.target[2],Lv.target[3]]:null;
+ $("wBar").innerHTML=zs.map((q,i)=>`<i class="${z===i+1?"on":""}" style="background:${q.color};${tz&&i+1>=tz[0]&&i+1<=tz[1]?"box-shadow:inset 0 -4px 0 var(--ink)":""}" title="Zone ${i+1}: ${q.lo}–${q.hi} bpm"></i>`).join("");
+ $("wMeaning").textContent=(ZMEAN[z]||"")+(Lv&&Lv.target?` Target for this: ${Lv.target[0]}–${Lv.target[1]} bpm (underlined).`:"");
+ $("wTime").textContent=Lv?`${Lv.phase==="active"?"Workout time":"Recovery"} ${mmss(Lv.phase==="active"?Lv.elapsed:120-Lv.recovery_left)}`+(Lv.kcal!=null?` · about ${Lv.kcal} kcal`:"")+(Lv.target_pct!=null&&Lv.phase==="active"?` · ${Lv.target_pct}% in target`:""):`Your zones: easy ${zs[1].lo}–${zs[1].hi} bpm, hard ${zs[3].lo}+ bpm.`;
  const coach=(V.coach||[]).slice(-3).map(c=>c.text);$("wCoach").innerHTML=coach.length?coach.map(t=>`<p style="margin:0 0 8px">${esc(t)}</p>`).join(""):"<p class='sub'>During a workout I'll tell you if you're going too hard or too easy for your goal.</p>";
  const last=(V.history||[]).slice(-1)[0],I=V.insights||{};
- $("wLast").innerHTML=last?`<p style="margin:0 0 6px"><b>${esc(last.activity)}</b>, ${Math.round(last.duration_s/60)} min, average ${f(last.avg,0)} bpm${last.simulated?" <span class='pill watch'>sample data</span>":""}</p>
+ $("wLast").innerHTML=last?`<p style="margin:0 0 6px"><b>${esc(last.activity)}</b>, ${Math.round(last.duration_s/60)} min, average ${f(last.avg,0)} bpm${last.kcal!=null?`, about ${last.kcal} kcal`:""}${last.simulated?" <span class='pill watch'>sample data</span>":""}</p>
+  ${last.target_pct!=null?`<p style="margin:0 0 6px">${last.target_pct}% of the time in the target range.</p>`:""}
   ${last.hrr60!=null?`<p style="margin:0 0 6px">Your heart dropped <b>${f(last.hrr60,0)} bpm</b> in the first minute after stopping. ${last.hrr60>=18?"That's a healthy, quick recovery.":last.hrr60>=12?"That's a normal recovery.":"That's a slow recovery: take it easier and rest well."}</p>`:""}
   ${(I.recovery||[]).slice(0,1).concat((V.load_msg||[]).slice(0,1)).map(t=>`<p style="margin:0 0 6px">${esc(t)}</p>`).join("")}`:"<p class='sub'>No workouts yet.</p>"}
 

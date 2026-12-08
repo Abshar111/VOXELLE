@@ -157,6 +157,7 @@ def doctor_view():
     hist = sports.get("history") or []
     return {
         "ready": True, "shared": True, "generated": now, "provenance": PROVENANCE,
+        "presenter": {k: (C.STREAM.get("presenter") or {}).get(k) for k in ("active", "caption", "n", "of")},
         "patient": {"name": act.name(), "kind": act.kind, "age": p.get("age"), "sex": p.get("sex"),
                     "activity": p.get("activity"), "conditions": p.get("conditions") or [], "meds": p.get("meds"),
                     "allergies": p.get("allergies"), "blood": p.get("blood"), "bmi": p.get("bmi")},

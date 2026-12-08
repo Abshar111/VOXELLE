@@ -21,6 +21,9 @@
 - **Elder care:** an older-adult Bayesian regression baseline, gentle options, spoken cues, an "Are you OK?" countdown and caregiver alerts.
 - **Transparency:** every input and calculation step is shown in the terminal and the **Backend** tab, and stored in SQLite.
 
+## Presenter demo (v8.4)
+Settings → **Presenter demo** (or the button next to the demo controls) runs a 90-second scripted loop on the real engine with captions: calm → spike → check-in → "exam tomorrow, stressed" → Bayesian update → slow breathing → recovery → "much better" → learned. Watch readings pause while it runs and nothing moves the baseline. The doctor view shows the caption too, and has a **PDF report** button (browser print, A4 landscape, no conversations).
+
 ## New in this version (v8): two dashboards
 | | Patient app `http://<server>/` | Doctor view `http://<server>/doctor` |
 |---|---|---|

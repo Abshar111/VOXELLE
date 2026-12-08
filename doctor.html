@@ -23,14 +23,23 @@ input{font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:
 .priv{background:#f0f4f8;border:1px dashed #b8c4d2;border-radius:12px;padding:12px 14px;font-size:13px;color:#3b4756}
 .st-high{color:var(--bad)}.st-low{color:var(--warn)}.st-normal{color:var(--ok)}
 #login{max-width:380px;margin:12vh auto}
+.prhead{display:none}#presD{background:#880e4f;color:#fff;border-radius:10px;padding:8px 14px;margin-bottom:12px;font-weight:600}
+@media print{@page{size:A4 landscape;margin:10mm}body{background:#fff;font-size:11.5px}.wrap{max-width:none;padding:0}button,a.btn,#presD,.tip{display:none!important}
+ .card{break-inside:avoid;box-shadow:none}.prhead{display:block;border-bottom:2px solid #1d2733;padding-bottom:6px;margin-bottom:10px}canvas{height:180px}}
+.tip{position:fixed;z-index:20;pointer-events:none;background:#1d2733;color:#fff;padding:6px 10px;border-radius:8px;font-size:12.5px;line-height:1.4;box-shadow:0 6px 18px #0003;transform:translate(-50%,-115%);white-space:nowrap}
+canvas.hv{cursor:crosshair}
 </style></head><body>
 <div id="login" class="card"><h1>AuraLoop clinician view</h1><p class="mut small">Enter the doctor PIN. It is printed in the laptop terminal running <code>python server.py</code> (or set as DOCTOR_PIN in .env).</p>
  <form onsubmit="login(event)"><input id="pin" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit PIN" aria-label="Doctor PIN"><div style="margin-top:10px"><button>Open</button></div></form><p id="lerr" class="small" style="color:var(--bad)"></p></div>
 
+<div id="tip" class="tip hide"></div>
 <div id="app" class="wrap hide">
+<div class="prhead"><b style="font-size:16px">AuraLoop clinician report</b> · <span id="prDate"></span> · Generated from wristband heart-rate data; conversations are not included.</div>
+
 <div class="top"><div><h1 id="pname">Patient</h1><div class="mut small" id="pmeta"></div></div>
  <div style="text-align:right"><div class="small"><i class="dot" id="dot"></i><span id="live"></span></div><div class="mut small" id="upd"></div>
-  <div style="margin-top:6px"><a class="btn sec" id="exR">Readings CSV</a> <a class="btn sec" id="exS">Sessions CSV</a> <button class="sec" onclick="logout()">Lock</button></div></div></div>
+  <div style="margin-top:6px"><button onclick="report()">PDF report</button> <a class="btn sec" id="exR">Readings CSV</a> <a class="btn sec" id="exS">Sessions CSV</a> <button class="sec" onclick="logout()">Lock</button></div></div></div>
+<div id="presD" class="hide"></div>
 <div id="noshare" class="card hide"><h2>Sharing is turned off</h2><p class="mut">The patient has chosen not to share their heart data with the doctor dashboard. They can switch it back on in the app under Settings.</p></div>
 <div id="main">
 <div class="grid k6" id="kpis"></div>
@@ -81,6 +90,7 @@ function load(){fetch("/api/doctor/data",{headers:{"x-doctor-token":TOK},cache:"
 let D=null;
 function render(d){D=d;if(!d.ready){$("pname").textContent="No patient set up yet";$("main").classList.add("hide");return}
  $("noshare").classList.toggle("hide",d.shared);$("main").classList.toggle("hide",!d.shared);if(!d.shared){$("pname").textContent=d.name;$("pmeta").textContent="";return}
+ const PR=d.presenter||{};$("presD").classList.toggle("hide",!PR.active);if(PR.active)$("presD").textContent=`Presenter demo ${PR.n||0}/${PR.of||8}: ${PR.caption||""} (scripted readings, not from the wristband)`;
  const p=d.patient,n=d.now;$("pname").textContent=p.name;
  $("pmeta").textContent=[p.age&&p.age+" y",p.sex,p.kind==="elder"?"elder-care profile":"everyday profile",p.activity&&("activity: "+p.activity),(p.conditions||[]).length&&("conditions: "+p.conditions.join(", ")),p.meds&&("medicines: "+p.meds),p.allergies&&("allergies: "+p.allergies),p.blood&&("blood "+p.blood)].filter(Boolean).join(" · ");
  $("dot").classList.toggle("on",n.band_connected);$("live").textContent=n.band_connected?"Wristband connected":n.live?"Receiving non-band data (demo/test)":"No live readings";
@@ -112,13 +122,14 @@ function render(d){D=d;if(!d.ready){$("pname").textContent="No patient set up ye
   <tr><td>Training load, 7 d vs 28 d avg</td><td class="n">${f(L.acute,0)} vs ${f(L.chronic,0)} TRIMP</td><td class="mut small">ratio ${f(L.acwr,2)} ${L.acwr>1.5?"(sharp increase)":L.acwr>1.3?"(rising)":L.acwr!=null&&L.acwr<0.8?"(lighter than usual)":""}</td></tr>
   <tr><td>Resting HR trend</td><td class="n">${S.rest_trend!=null?(S.rest_trend>0?"+":"")+f(S.rest_trend,1)+" bpm/week":"needs several days"}</td><td></td></tr>
   <tr><td>Zones (Karvonen)</td><td colspan="2" class="small">${(S.zones||[]).map(z=>`Z${z.zone} ${z.lo}–${z.hi}`).join(" · ")}</td></tr></table>`;
- const W=S.history||[];$("tW").innerHTML=W.length?`<tr><th>Date</th><th>Activity</th><th>Min</th><th>Avg</th><th>Max</th><th>TRIMP</th><th>HRR60</th><th>Drift</th></tr>`+W.slice().reverse().map(w=>`<tr><td class="n">${new Date(w.t*1000).toLocaleDateString()}${w.simulated?" "+tag("pseudo"):""}</td><td>${esc(w.activity)}</td><td class="n">${Math.round(w.duration_s/60)}</td><td class="n">${f(w.avg,0)}</td><td class="n">${f(w.max,0)}</td><td class="n">${f(w.trimp,0)}</td><td class="n">${w.hrr60!=null?f(w.hrr60,0):"–"}</td><td class="n">${w.drift!=null?f(w.drift,1)+"%":"–"}</td></tr>`).join(""):"<tr><td class='mut'>No workouts.</td></tr>";
+ const W=S.history||[];$("tW").innerHTML=W.length?`<tr><th>Date</th><th>Activity</th><th>Min</th><th>Avg</th><th>Max</th><th>TRIMP</th><th>HRR60</th><th>Drift</th><th>kcal</th></tr>`+W.slice().reverse().map(w=>`<tr><td class="n">${new Date(w.t*1000).toLocaleDateString()}${w.simulated?" "+tag("pseudo"):""}</td><td>${esc(w.activity)}${w.custom?` <span class="tag ${w.custom.source==="ai"?"derived":"estimate"}" title="zones ${w.custom.target_zones.join("–")}, ${w.custom.met} MET">${w.custom.source==="ai"?"AI-profiled":"table"}</span>`:""}</td><td class="n">${Math.round(w.duration_s/60)}</td><td class="n">${f(w.avg,0)}</td><td class="n">${f(w.max,0)}</td><td class="n">${f(w.trimp,0)}</td><td class="n">${w.hrr60!=null?f(w.hrr60,0):"–"}</td><td class="n">${w.drift!=null?f(w.drift,1)+"%":"–"}</td><td class="n">${w.kcal!=null?w.kcal:"–"}</td></tr>`).join(""):"<tr><td class='mut'>No workouts.</td></tr>";
  $("wNote").textContent=S.any_simulated?"Rows marked pseudo are sample workouts generated for demonstration, not this patient's data.":"";
  const E=d.elder;$("elderCard").classList.toggle("hide",!E);
  if(E){const pr=E.pred||{},mo=E.model||{};$("eModel").innerHTML=`<h3>Expected resting pulse for this profile ${tag("pseudo")}</h3><p class="small">${f(pr.rhr,0)} ± ${f(pr.rhr_sd,0)} bpm, RMSSD ~${f(pr.rmssd,0)} ms. From a Bayesian model trained on ${mo.n||"–"} synthetic people aged 60+ (${esc(mo.source||"")}), calibrated to published literature. Not measured on this patient; the live baseline above replaces it as readings arrive.</p>${E.emergency?'<p style="color:var(--bad)"><b>Emergency check in progress.</b></p>':""}`;
   $("tAl").innerHTML=(E.alerts||[]).length?E.alerts.slice().reverse().map(a=>`<tr><td class="n">${new Date(a.t*1000).toLocaleString([], {weekday:"short",hour:"2-digit",minute:"2-digit"})}</td><td>${esc(a.level)}</td><td class="small">${esc(a.text)}</td></tr>`).join(""):"<tr><td class='mut'>None.</td></tr>"}
  $("prov").innerHTML=Object.entries(d.provenance).map(([k,v])=>`<p style="margin:4px 0">${tag(k)} ${esc(v)}</p>`).join("")}
 
+function report(){$("prDate").textContent=new Date().toLocaleString();if(D)render(D);setTimeout(()=>window.print(),300)}
 /* ---------- charts ---------- */
 function cv(id){const c=$(id),r=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;if(!w)return[null,0,0];c.width=w*r;c.height=h*r;const g=c.getContext("2d");g.scale(r,r);g.clearRect(0,0,w,h);g.font="11px Segoe UI,sans-serif";return[g,w,h]}
 function axes(g,w,h,L,B,lo,hi,Y){g.fillStyle="#5f6b7a";for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,y=Y(v);g.strokeStyle="#edf1f5";g.beginPath();g.moveTo(L,y);g.lineTo(w-6,y);g.stroke();g.fillText(Math.round(v),4,y+4)}}
@@ -128,17 +139,24 @@ function drawTrend(d){const[g,w,h]=cv("cTrend");if(!g)return;const pts=(d.trend_
  axes(g,w,h,L,B,lo,hi,Y);g.fillStyle="#e3edf9";g.fillRect(L,Y(n.baseline+n.baseline_sd*2),w-L-6,Y(n.baseline-n.baseline_sd*2)-Y(n.baseline+n.baseline_sd*2));
  g.setLineDash([5,4]);g.strokeStyle="#c62828";[n.alert_high,n.alert_low].forEach(v=>{g.beginPath();g.moveTo(L,Y(v));g.lineTo(w-6,Y(v));g.stroke()});g.setLineDash([]);
  g.strokeStyle="#1f5fa8";g.lineWidth=2;g.beginPath();let on=false;(d.trend_60min||[]).forEach(([t,v])=>{if(v==null){on=false;return}on?g.lineTo(X(t),Y(v)):g.moveTo(X(t),Y(v));on=true});g.stroke();g.lineWidth=1;
+ setHv("cTrend",pts.map(([t,v])=>({x:X(t),y:Y(v),txt:`${f(v,0)} bpm (30 s mean) · ${clock(d.generated+t*60)}${v>n.alert_high?" · above alert line":v<n.alert_low?" · below alert line":""}`})));
  g.fillStyle="#5f6b7a";["−60 min","−45","−30","−15","now"].forEach((s,i)=>g.fillText(s,Math.min(L+(w-L-30)*i/4,w-30),h-5))}
 function drawDay(d){const[g,w,h]=cv("cDay");if(!g)return;const H=d.hourly_24h||[],v=H.filter(x=>x.mean!=null),L=34,B=20;
  if(!v.length){g.fillStyle="#5f6b7a";g.fillText("No stored readings in the last 24 h",L,h/2);return}
  const lo=Math.min(...v.map(x=>x.min))-4,hi=Math.max(...v.map(x=>x.max))+4,Y=q=>h-B-(h-B-8)*(q-lo)/(hi-lo),bw=(w-L-6)/24;axes(g,w,h,L,B,lo,hi,Y);
- H.forEach((x,i)=>{if(x.mean==null)return;const cx=L+i*bw+bw/2;g.fillStyle=x.band?"#c9d7ea":"#dfe4e8";g.fillRect(cx-bw*.3,Y(x.max),bw*.6,Math.max(2,Y(x.min)-Y(x.max)));g.fillStyle=x.band?"#1f5fa8":"#b0bec5";g.beginPath();g.arc(cx,Y(x.mean),3,0,7);g.fill()});
- g.fillStyle="#5f6b7a";["−24 h","−18","−12","−6","now"].forEach((s,i)=>g.fillText(s,Math.min(L+(w-L-30)*i/4,w-30),h-5))}
+ const hv=[];H.forEach((x,i)=>{if(x.mean==null)return;const cx=L+i*bw+bw/2;hv.push({x:cx,y:Y(x.mean),txt:`${clock(d.generated+x.h*3600)}–${clock(d.generated+(x.h+1)*3600)}: mean ${f(x.mean,0)}, range ${f(x.min,0)}–${f(x.max,0)} bpm · ${x.n} readings${x.band?"":" (not from band)"}`});g.fillStyle=x.band?"#c9d7ea":"#dfe4e8";g.fillRect(cx-bw*.3,Y(x.max),bw*.6,Math.max(2,Y(x.min)-Y(x.max)));g.fillStyle=x.band?"#1f5fa8":"#b0bec5";g.beginPath();g.arc(cx,Y(x.mean),3,0,7);g.fill()});
+ setHv("cDay",hv);g.fillStyle="#5f6b7a";["−24 h","−18","−12","−6","now"].forEach((s,i)=>g.fillText(s,Math.min(L+(w-L-30)*i/4,w-30),h-5))}
 function drawMu(d){const[g,w,h]=cv("cMu");if(!g)return;const p=d.baseline_history||[],L=30,B=16;
  $("muNote").textContent=`Now ${f(d.now.baseline,1)} ± ${f(d.now.baseline_sd,1)} bpm. Learned only from calm readings from the patient's own band.`;
  if(p.length<2){g.fillStyle="#5f6b7a";g.fillText("Builds up as calm readings arrive",L,h/2);return}
  const lo=Math.min(...p.map(x=>x[1]))-2,hi=Math.max(...p.map(x=>x[1]))+2,x0=p[0][0],Y=v=>h-B-(h-B-8)*(v-lo)/(hi-lo),X=t=>L+(w-L-6)*(t-x0)/(0-x0||1);axes(g,w,h,L,B,lo,hi,Y);
- g.strokeStyle="#1f5fa8";g.lineWidth=2;g.beginPath();p.forEach(([t,v],i)=>i?g.lineTo(X(t),Y(v)):g.moveTo(X(t),Y(v)));g.stroke()}
+ g.strokeStyle="#1f5fa8";g.lineWidth=2;g.beginPath();p.forEach(([t,v],i)=>i?g.lineTo(X(t),Y(v)):g.moveTo(X(t),Y(v)));g.stroke();
+ setHv("cMu",p.map(([t,v])=>({x:X(t),y:Y(v),txt:`baseline ${f(v,1)} bpm · ${clock(d.generated+t)}`})))}
+function clock(ts){return new Date(ts*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}
+function setHv(id,pts){const c=$(id);c._hv=pts;if(c._hb)return;c._hb=1;c.classList.add("hv");const tip=$("tip");
+ const show=e=>{const r=c.getBoundingClientRect(),x=(e.touches?e.touches[0].clientX:e.clientX)-r.left;let b=null,bd=1e9;(c._hv||[]).forEach(p=>{const q=Math.abs(p.x-x);if(q<bd){bd=q;b=p}});
+  if(!b||bd>40){tip.classList.add("hide");return}tip.textContent=b.txt;const hw=tip.offsetWidth/2+8;tip.style.left=Math.min(innerWidth-hw,Math.max(hw,r.left+b.x))+"px";tip.style.top=(r.top+b.y)+"px";tip.classList.remove("hide")};
+ c.addEventListener("mousemove",show);c.addEventListener("mouseleave",()=>tip.classList.add("hide"));c.addEventListener("touchstart",show,{passive:true});c.addEventListener("touchend",()=>setTimeout(()=>tip.classList.add("hide"),1500))}
 addEventListener("resize",()=>D&&render(D));
 if(TOK)start();
 </script></body></html>

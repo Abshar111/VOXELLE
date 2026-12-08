@@ -30,12 +30,15 @@ Not medical advice: zone formulas are population estimates personalised with you
 import math
 import random
 import statistics
+
+import activity as AC
 import time
 
 ZONE_PCT = [0.50, 0.60, 0.70, 0.80, 0.90]
 ZONE_NAMES = ["Very light", "Light", "Moderate", "Hard", "Maximum"]
 ZONE_COLORS = ["#9e9e9e", "#1e88e5", "#43a047", "#fb8c00", "#e53935"]
 ACTIVITIES = ["Running", "Walking", "Cycling", "Strength / gym", "Other"]
+DEFAULT_MET = {"Running": 9.0, "Walking": 3.5, "Cycling": 7.0, "Strength / gym": 5.0}   # Compendium of Physical Activities
 GOALS = {"free": ("Free workout", None), "easy": ("Easy endurance", 2), "tempo": ("Tempo", 3), "intervals": ("Intervals", 4)}
 RECOVERY_SECS = 120
 
@@ -120,8 +123,12 @@ def signal_quality(pts, now, window=60.0):
 class Workout:
     """One live workout. Feed it every reading with add(); stop() starts the 2-minute recovery phase."""
 
-    def __init__(self, activity, goal, rest, hrmax, female=False, t0=None):
+    def __init__(self, activity, goal, rest, hrmax, female=False, t0=None, custom=None, weight=None, age=None):
         self.activity, self.goal = activity, goal
+        self.custom = custom                # activity.py profile for a user-typed activity (zones, MET, pattern, tips)
+        self.weight, self.age = weight, age
+        self.kcal = 0.0                     # heart-rate based (Keytel) when weight is known
+        self.target_secs = 0.0
         self.rest, self.hrmax, self.female = float(rest), float(hrmax), bool(female)
         self.t0 = t0 or time.time()
         self.pts = []                       # (t, bpm) during exercise
@@ -143,11 +150,18 @@ class Workout:
             return
         if self.stop_t is None:
             if self.pts:
-                dt = min(max(t - self.pts[-1][0], 0.0), 10.0)
+                dt = min(max(t - self.pts[-1][0], 0.0), 45.0)     # band reads every ~5-30 s; bigger gaps = signal lost
                 prev = self.pts[-1][1]
                 hr_mid = (prev + bpm) / 2
-                self.zone_secs[zone_of(hr_mid, self.rest, self.hrmax)] += dt
+                z = zone_of(hr_mid, self.rest, self.hrmax)
+                self.zone_secs[z] += dt
                 self.trimp += trimp_increment(hr_mid, self.rest, self.hrmax, dt / 60.0, self.female)
+                tz = self.target_zones()
+                if tz and tz[0] <= z <= tz[1]:
+                    self.target_secs += dt
+                k = AC.keytel_kcal_per_min(hr_mid, self.age, self.weight, self.female)
+                if k is not None:
+                    self.kcal += k * dt / 60.0
             self.pts.append((t, bpm))
             self.peak = max(self.peak, bpm)
             if bpm > self.hrmax:            # personalise: you just showed a higher max
@@ -160,6 +174,16 @@ class Workout:
             self.rec.append((t, bpm))
             if t - self.stop_t >= RECOVERY_SECS + 2:
                 self.done = True
+
+    def target_zones(self):
+        g = GOALS.get(self.goal, (None, None))[1]
+        if g:
+            return (g, g)
+        return tuple(self.custom["target_zones"]) if self.custom else None
+
+    def kcal_met(self):
+        return AC.met_kcal(self.custom["met"] if self.custom else DEFAULT_MET.get(self.activity), self.weight,
+                           self.duration() / 60.0)
 
     def stop(self, t=None):
         t = t or (self.pts[-1][0] if self.pts else time.time())
@@ -183,6 +207,8 @@ class Workout:
 
     def drift(self):
         """Cardiac drift %: second half vs first half of the work part (after a 2-min warm-up when long enough)."""
+        if self.custom and self.custom.get("pattern") == "intermittent":
+            return None                                  # bursts and rests: drift is not meaningful
         if len(self.pts) < 8 or self.pts[-1][0] - self.pts[0][0] < 240:
             return None                                  # needs 4 minutes: the first 2 are warm-up
         start = self.pts[0][0] + 120
@@ -195,6 +221,13 @@ class Workout:
         if not a or not b2:
             return None
         return round((statistics.mean(b2) - statistics.mean(a)) / statistics.mean(a) * 100, 1)
+
+    def target_bpm(self):
+        tz = self.target_zones()
+        if not tz:
+            return None
+        zs = zones(self.rest, self.hrmax)
+        return [zs[tz[0] - 1]["lo"], zs[tz[1] - 1]["hi"], tz[0], tz[1]]
 
     def duration(self):
         return (self.pts[-1][0] - self.pts[0][0]) if len(self.pts) > 1 else 0.0
@@ -215,7 +248,10 @@ class Workout:
                 "recovery_left": max(0, round(RECOVERY_SECS - (now - self.stop_t))) if self.stop_t else None,
                 "hrr60": self.hrr(60) if self.stop_t and now - self.stop_t >= 60 else None,
                 "hrr120": self.hrr(120) if self.stop_t and now - self.stop_t >= 120 else None,
-                "quality": signal_quality(all_pts, now),
+                "quality": signal_quality(all_pts, now), "custom": self.custom,
+                "target": self.target_bpm(), "target_pct": round(100 * self.target_secs / max(self.duration(), 1)) if self.target_zones() else None,
+                "kcal": round(self.kcal) if self.weight else None,
+                "kcal_met": round(self.kcal_met()) if self.weight and self.kcal_met() is not None else None,
                 "series": [[round(t - now, 1), b] for t, b in (self.pts + self.rec) if now - t <= 600]}
 
     def summary(self):
@@ -227,7 +263,10 @@ class Workout:
                 "rmssd": round(statistics.mean(self.hrv["rmssd"]), 1) if self.hrv["rmssd"] else None,
                 "sdnn": round(statistics.mean(self.hrv["sdnn"]), 1) if self.hrv["sdnn"] else None,
                 "rest": round(self.rest, 1), "hrmax": round(self.hrmax),
-                "curve": minute_curve(self.pts), "simulated": False}
+                "curve": minute_curve(self.pts), "simulated": False, "custom": self.custom,
+                "target_pct": round(100 * self.target_secs / max(self.duration(), 1)) if self.target_zones() else None,
+                "kcal": round(self.kcal) if self.weight else None,
+                "kcal_met": round(self.kcal_met()) if self.weight and self.kcal_met() is not None else None}
 
 
 def minute_curve(pts):
@@ -255,6 +294,13 @@ def coach(live, history_note=None):
         return (f"above{goal}", f"You're above your target (zone {goal}, {zs[goal - 1]['lo']}-{zs[goal - 1]['hi']} bpm). Slow down a little.")
     if goal and z < goal and live["elapsed"] > 120:
         return (f"below{goal}", f"You're below your target (zone {goal}, from {zs[goal - 1]['lo']} bpm). Pick up the pace a little.")
+    tg, cu = live.get("target"), live.get("custom")
+    if not goal and tg and cu:
+        lo, hi, zlo, zhi = tg
+        if live["bpm"] > hi and live["elapsed"] > 60:
+            return ("c_above", f"For {cu['name'].lower()}, zones {zlo}-{zhi} ({lo}-{hi} bpm) are typical. You're above that: ease off a little.")
+        if live["bpm"] < lo and live["elapsed"] > 180 and cu.get("pattern") == "steady":
+            return ("c_below", f"You're below the usual range for {cu['name'].lower()} ({lo}-{hi} bpm). Pick it up if you feel good.")
     if live["quality"]["score"] < 50:
         return ("quality", "Heart-rate signal is weak: tighten the band slightly above the wrist bone.")
     return None

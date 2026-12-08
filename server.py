@@ -36,6 +36,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import core as C
+import activity as AC
+import presenter as PR
 import clinic as CL
 import personalize as P
 
@@ -420,13 +422,40 @@ async def training_stop(request: Request):
 @app.post("/api/sport/start")
 async def sport_start(request: Request):
     d = await body(request)
+    custom = None
+    text = str(d.get("custom") or "").strip()
+    if text:
+        # "Other": the user typed their own activity. Ask the LLM (outside the lock) or use the built-in table.
+        fn = (lambda sys_, user: C.LLM.complete(sys_, user, max_tokens=400)) if C.HAS_LLM() else None
+        custom = await asyncio.to_thread(AC.profile_activity, text, fn)
     with C.L:
         e = eng(d)
         if not e.ready:
             return fail("set up a profile first")
         if e.workout is None:
-            e.start_workout(d.get("activity", "Running"), d.get("goal", "free"))
-    return ok()
+            e.start_workout(d.get("activity", "Running"), d.get("goal", "free"), custom=custom, weight=d.get("weight"))
+            e.save()
+    C.push()
+    return {"ok": True, "custom": custom}
+
+
+@app.post("/api/presenter")
+async def presenter(request: Request):
+    """Scripted 2-minute live demo for talks: {"action": "start"|"stop"}."""
+    d = await body(request)
+    if d.get("action") == "stop":
+        PR.stop()
+        return ok()
+    err = PR.start()
+    return fail(err) if err else ok()
+
+
+@app.post("/api/sport/preview")
+async def sport_preview(request: Request):
+    """Shows what AuraLoop will use for a typed activity before the workout starts."""
+    d = await body(request)
+    fn = (lambda sys_, user: C.LLM.complete(sys_, user, max_tokens=400)) if C.HAS_LLM() else None
+    return await asyncio.to_thread(AC.profile_activity, str(d.get("custom") or ""), fn)
 
 
 @app.post("/api/sport/stop")

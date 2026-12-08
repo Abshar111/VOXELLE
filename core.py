@@ -732,13 +732,22 @@ class Engine:
         seen = max([w.get("max") or 0 for w in self.workouts if not w.get("simulated")] + [0])
         return round(self.mu, 1), round(max(pred, seen), 1), round(pred, 1)
 
-    def start_workout(self, activity="Running", goal="free"):
+    def start_workout(self, activity="Running", goal="free", custom=None, weight=None):
         rest, hrmax, pred = self.hr_limits()
-        activity = activity if activity in SP.ACTIVITIES else "Other"
+        if custom:
+            activity = custom["name"]
+        else:
+            activity = activity if activity in SP.ACTIVITIES else "Other"
         goal = goal if goal in SP.GOALS else "free"
+        if weight:
+            try:
+                self.profile["weight"] = max(25.0, min(250.0, float(weight)))
+            except (TypeError, ValueError):
+                pass
         self.end_episode(time.time(), learn_base_rate=False) if self.episode else None
         self.session = None
-        w = SP.Workout(activity, goal, rest, hrmax, self.female())
+        w = SP.Workout(activity, goal, rest, hrmax, self.female(), custom=custom, weight=self.profile.get("weight"),
+                       age=int(self.profile.get("age") or 0) or None)
         w.hrmax0 = hrmax
         self.workout, self.coach_seen = w, {}
         self.coach_msgs = []
@@ -748,8 +757,13 @@ class Engine:
             "zones (Karvonen: rest + p x (max - rest))": [f"Z{z['zone']} {z['lo']}-{z['hi']}" for z in zs],
             "stress popups": "paused during the workout", "flash": f">= {hrmax:.0f} bpm (your max) or <= {FLASH_LOW:g}"})
         tgt = SP.GOALS[goal][1]
-        self.say(f"Workout started: {activity}. " + (f"Target zone {tgt}: {zs[tgt - 1]['lo']}-{zs[tgt - 1]['hi']} bpm. " if tgt else "")
-                 + "Stress popups are paused; I'll coach you on intensity.", speak=True, toast=True)
+        if custom:
+            tr = w.target_bpm()
+            trace(self.kind, "sports", f"Custom activity set up ({'AI' if custom['source'] == 'ai' else 'built-in table'})", custom)
+        msg = f"Workout started: {activity}. " + (f"Target zone {tgt}: {zs[tgt - 1]['lo']}-{zs[tgt - 1]['hi']} bpm. " if tgt else "")
+        if custom and not tgt:
+            msg += f"Typical for this: zones {tr[2]}-{tr[3]} ({tr[0]}-{tr[1]} bpm). "
+        self.say(msg + "Stress popups are paused; I'll coach you on intensity.", speak=True, toast=True)
 
     def coach_say(self, key, text, gap=45):
         now = time.time()
@@ -828,15 +842,19 @@ class Engine:
                  "load features have something to compare with.", toast=True)
         self.save()
 
+    def sports_weight(self):
+        return (self.profile or {}).get("weight")
+
     def sports_view(self):
         rest, hrmax, pred = self.hr_limits()
         now = time.time()
         L, load_msg = SP.load_insight(self.workouts)
         hist = [{k: w.get(k) for k in ("t", "activity", "duration_s", "avg", "max", "trimp", "hrr60", "hrr120", "drift",
-                                        "rmssd", "zone_secs", "simulated")} for w in self.workouts[-12:]]
+                                        "rmssd", "zone_secs", "simulated", "kcal", "kcal_met", "target_pct", "custom")} for w in self.workouts[-12:]]
         last = self.workouts[-1] if self.workouts else None
         return {"rest": rest, "hrmax": hrmax, "pred": pred, "zones": SP.zones(rest, hrmax),
-                "activities": SP.ACTIVITIES, "goals": {k: v[0] for k, v in SP.GOALS.items()},
+                "activities": SP.ACTIVITIES, "goals": {k: v[0] for k, v in SP.GOALS.items()}, "weight": self.sports_weight(),
+                "recent_custom": list(dict.fromkeys(w["custom"]["name"] for w in reversed(self.workouts) if w.get("custom")))[:5],
                 "live": self.workout.live(now, list(STREAM["pts"]), self.mu) if self.workout else None,
                 "coach": self.coach_msgs[-5:], "history": hist, "load": L, "load_msg": load_msg,
                 "rest_log": [[round((t - now) / 86400, 1), r] for t, r in self.rest_log[-30:]],
@@ -2054,13 +2072,16 @@ def ingest(bpm, ts=None, source="phone"):
         now = t if abs(t - real) < 120 else real          # ignore a phone clock that is far off
     with L:
         S = STREAM
+        if source == "phone" and (S.get("presenter") or {}).get("active"):
+            return                                        # presenter demo running: band readings paused, not mixed in
         if source == "phone":
             S["ext_ever"] = True
             if S["sim"] in SIM_AUTO_CALM:
                 S["sim"] = "calm"                         # real band data arrived: end any demo scenario
         # test readings and (once a real band is in use) demo readings are shown and can raise alerts,
         # but never move your learned baseline
-        S["learn"] = source not in ("test",) and not (source == "demo" and S.get("ext_ever"))
+        S["learn"] = (bool(S.get("presenter_learn")) if source == "presenter"
+                      else source not in ("test",) and not (source == "demo" and S.get("ext_ever")))
         if S["last_t"] and now <= S["last_t"]:
             now = S["last_t"] + 0.01                      # keep the stream time-ordered
         S["pts"].append((now, bpm))
@@ -2215,7 +2236,8 @@ def snapshot():
     return dict(active=ACTIVE[0], ip=f"{IP}:{PORT}", sim=S["sim"], llm=LLM.status(), m=S.get("display") or S["shared"],
                 spec_est=spec_est, poin_est=poin_est,
                 live=bool(S["last_t"] and now - S["last_t"] < 30), ext=now - S["ext"] < PHONE_HOLD_SECS,
-                ext_ever=bool(S.get("ext_ever")), band_age=round(now - S["ext"]) if S["ext"] else None,
+                ext_ever=bool(S.get("ext_ever")),
+                presenter={k: (S.get("presenter") or {}).get(k) for k in ("active", "step", "caption", "n", "of", "error")}, band_age=round(now - S["ext"]) if S["ext"] else None,
                 beats=beats(now), series=[[round(x - now, 1), b] for x, b in S["pts"] if x >= now - 90],
                 hist=[{**x, "t": round(x["t"] - now)} for x in list(S["hist"])[-450:]],
                 spec=spec, poin=poin, ref=ref_for(age), age=age,
@@ -2299,7 +2321,8 @@ def loop():
 
 
 def S_ok_sim(now):
-    return STREAM["sim"] not in ("off", "paused") and now - STREAM["ext"] > PHONE_HOLD_SECS
+    return (STREAM["sim"] not in ("off", "paused") and now - STREAM["ext"] > PHONE_HOLD_SECS
+            and not (STREAM.get("presenter") or {}).get("active"))
 
 
 # =====================================================================================================

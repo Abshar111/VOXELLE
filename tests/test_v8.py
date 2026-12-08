@@ -198,3 +198,66 @@ def test_status_says_when_alerts_are_paused_after_support():
         c.post("/api/say", json={"text": "i want to end my life", "engine": "general"})
         st = g.alert_status()
         assert st["on"] is False and "paused" in st["text"]
+
+
+# ---------------------------------------------------------------- v8.3: typed activities
+import activity as ACT
+
+
+def test_activity_rules_and_safe_ai_answers():
+    b = ACT.profile_activity("badminton doubles")
+    assert b["source"] == "rules" and b["pattern"] == "intermittent" and b["target_zones"] == [2, 4]
+    y = ACT.profile_activity("morning yoga")
+    assert y["category"] == "mind_body" and y["target_zones"][1] <= 2
+    unknown = ACT.profile_activity("xyzzy")
+    assert 1 <= unknown["target_zones"][0] <= unknown["target_zones"][1] <= 5
+    crazy = '{"name":"Garba","category":"dance","met":99,"target_zones":[0,9],"pattern":"wild","tips":["Sip water"],"caution":""}'
+    g = ACT.profile_activity("garba", lambda s, u: "Sure! " + crazy)
+    assert g["source"] == "ai" and g["met"] == 14.0 and g["target_zones"] == [1, 5] and g["pattern"] in ("steady", "intermittent")
+    assert ACT.profile_activity("garba", lambda s, u: 1 / 0)["source"] == "rules"     # LLM failure -> table
+
+
+def test_custom_workout_coaches_to_activity_zones_and_counts_calories():
+    with TestClient(server.app) as c:
+        g = _ready(c)
+        _feed(c, [74] * 11)
+        r = c.post("/api/sport/start", json={"activity": "Other", "custom": "yoga", "goal": "free", "weight": 60}).json()
+        assert r["custom"]["category"] == "mind_body"
+        w = g.workout
+        assert w.activity.lower() == "yoga" and w.target_zones() == (1, 2) and g.profile["weight"] == 60
+        t0 = time.time()
+        for i in range(8):
+            w.add(t0 + 20 * i, 175)
+        live = w.live(t0 + 160, [], g.mu)
+        assert live["kcal"] and live["kcal"] > 0 and live["target"][2:] == [1, 2]
+        assert w.drift() is None or w.custom["pattern"] == "steady"
+        import sports as SP
+        live["elapsed"] = 200
+        live["quality"] = {"score": 90, "label": "good"}
+        key, msg = SP.coach(live) or (None, "")
+        assert key in ("c_above", "z5", "approach5") and msg
+
+
+# ---------------------------------------------------------------- v8.4: presenter demo
+import presenter as PRES
+
+
+def test_presenter_demo_runs_the_whole_loop_without_touching_the_baseline(monkeypatch):
+    monkeypatch.setattr(PRES, "SPEED", 0.02)
+    monkeypatch.setattr(C, "HAS_LLM", lambda: False)
+    with TestClient(server.app) as c:
+        g = _ready(c)
+        _feed(c, [74] * 11)
+        mu0, n0 = g.mu, sum(r["n"] for r in g.snap()["prio"])
+        assert c.post("/api/presenter", json={"action": "start"}).json()["ok"]
+        steps = set()
+        t_end = time.time() + 40
+        while time.time() < t_end and PRES.STATE["active"]:
+            steps.add(PRES.STATE["step"])
+            c.post("/biometrics", json={"hr": 140})          # band data is paused during the demo
+            time.sleep(0.05)
+        assert not PRES.STATE["active"] and PRES.STATE["error"] is None, PRES.STATE
+        assert {"spike", "calming", "doctor"} <= steps
+        assert sum(r["n"] for r in g.snap()["prio"]) > n0       # an option was tried and learned from
+        assert abs(g.mu - mu0) < 1.0 and g.phase == "monitoring"
+        assert all(h["bpm"] < 130 for h in list(C.STREAM["hist"])[-40:])   # the 140s never got in
